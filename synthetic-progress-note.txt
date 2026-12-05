@@ -1,0 +1,6 @@
+﻿Synthetic progress note for PAT-SYN-005.
+The patient record documents Type 2 diabetes mellitus.
+Current medication listed in this synthetic note: Metformin 500 mg twice daily.
+The note does not document a previous adverse reaction to Metformin.
+HbA1c is recorded as 7.2 percent.
+This document is synthetic and is intended only for software testing.

@@ -1,0 +1,28 @@
+Healthcare AI Platform — Phase 4 Clinical RAG patch
+
+Apply this ZIP at the root of the existing project. It contains only the files changed or added for Phase 4.
+
+Updated:
+- README.md
+- docker-compose.yaml
+- requirements-phase2.txt
+- app/config.py
+- app/dependencies.py
+- app/main.py
+- app/llm/vertex_gemini.py
+- app/agents/conversational.py
+- app/routers/chat.py
+- .env.example
+
+Added:
+- app/agents/clinical_rag.py
+- app/rag/__init__.py
+- app/rag/embeddings.py
+- app/rag/vector_store.py
+- app/schemas/documents.py
+- tests/test_clinical_rag.py
+- tests/test_conversational_agent.py
+- PHASE4-CLINICAL-RAG.md
+- PHASE4-PATCH-MANIFEST.txt
+
+No .env, ADC credentials, Terraform state, or .terraform directories are included.
