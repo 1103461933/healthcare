@@ -1,0 +1,303 @@
+﻿{
+  "name": "healthcare",
+  "networks": {
+    "default": {
+      "name": "healthcare_default",
+      "ipam": {}
+    }
+  },
+  "services": {
+    "api": {
+      "restart": "unless-stopped",
+      "container_name": "healthcare-api",
+      "command": null,
+      "entrypoint": null,
+      "environment": {
+        "CHAT_API_KEY": "REEMPLAZAR_CON_TU_NUEVA_API_KEY",
+        "DATABASE_URL": "postgresql+asyncpg://healthcare:healthcare_dev_only@postgres:5432/healthcare",
+        "DOCUMENT_AI_LOCATION": "us",
+        "DOCUMENT_AI_PROCESSOR_ID": "c6072de68ff5e6b3",
+        "EMBEDDING_DIMENSIONS": "768",
+        "EMBEDDING_LOCATION": "us-central1",
+        "EMBEDDING_MODEL": "gemini-embedding-001",
+        "FHIR_BACKEND": "gcp",
+        "GCS_DOCUMENTS_BUCKET": "healthcare-ai-documents-gcloud-learn-498622",
+        "GEMINI_MODEL": "gemini-3.8-flash",
+        "GOOGLE_APPLICATION_CREDENTIALS": "/home/appuser/.config/gcloud/application_default_credentials.json",
+        "GOOGLE_CLOUD_FHIR_BASE_URL": "https://healthcare.googleapis.com/v1/projects/gcloud-learn-498622/locations/us-central1/datasets/healthcare-ai-dataset/fhirStores/clinical-fhir-r4/fhir",
+        "GOOGLE_CLOUD_LOCATION": "global",
+        "GOOGLE_CLOUD_PROJECT": "gcloud-learn-498622",
+        "HAPI_FHIR_BASE_URL": "http://hapi-fhir:8080/fhir",
+        "PUBSUB_EMULATOR_HOST": "pubsub-emulator:8085",
+        "PUBSUB_PROJECT_ID": "gcloud-learn-498622",
+        "QDRANT_COLLECTION": "clinical_documents",
+        "QDRANT_URL": "http://qdrant:6333"
+      },
+      "networks": {
+        "default": null
+      },
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "C:\\Users\\xenca\\AppData\\Roaming/gcloud",
+          "target": "/home/appuser/.config/gcloud",
+          "read_only": true
+        }
+      ],
+      "build": {
+        "context": "C:\\Users\\xenca\\Documents\\gcp\\healthcare",
+        "dockerfile": "Dockerfile"
+      },
+      "depends_on": {
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        },
+        "pubsub-emulator": {
+          "condition": "service_started",
+          "required": true
+        }
+      },
+      "ports": [
+        {
+          "mode": "ingress",
+          "target": 8080,
+          "published": "8080",
+          "protocol": "tcp"
+        }
+      ]
+    },
+    "fhir-postgres": {
+      "profiles": [
+        "healthcare"
+      ],
+      "restart": "unless-stopped",
+      "container_name": "healthcare-fhir-postgres",
+      "command": null,
+      "entrypoint": null,
+      "environment": {
+        "POSTGRES_DB": "fhir",
+        "POSTGRES_PASSWORD": "fhir_dev_only",
+        "POSTGRES_USER": "fhir"
+      },
+      "image": "postgres:16-alpine",
+      "networks": {
+        "default": null
+      },
+      "volumes": [
+        {
+          "type": "volume",
+          "source": "fhir_postgres_data",
+          "target": "/var/lib/postgresql/data",
+          "volume": {}
+        }
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD-SHELL",
+          "pg_isready -U fhir -d fhir"
+        ],
+        "timeout": "5s",
+        "interval": "5s",
+        "retries": 10
+      }
+    },
+    "hapi-fhir": {
+      "profiles": [
+        "healthcare"
+      ],
+      "restart": "unless-stopped",
+      "container_name": "healthcare-hapi-fhir",
+      "command": null,
+      "entrypoint": null,
+      "environment": {
+        "SPRING_DATASOURCE_DRIVER_CLASS_NAME": "org.postgresql.Driver",
+        "SPRING_DATASOURCE_PASSWORD": "fhir_dev_only",
+        "SPRING_DATASOURCE_URL": "jdbc:postgresql://fhir-postgres:5432/fhir",
+        "SPRING_DATASOURCE_USERNAME": "fhir",
+        "SPRING_JPA_PROPERTIES_HIBERNATE_DIALECT": "ca.uhn.fhir.jpa.model.dialect.HapiFhirPostgresDialect",
+        "SPRING_JPA_PROPERTIES_HIBERNATE_SEARCH_ENABLED": "false"
+      },
+      "image": "hapiproject/hapi:latest",
+      "networks": {
+        "default": null
+      },
+      "depends_on": {
+        "fhir-postgres": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "ports": [
+        {
+          "mode": "ingress",
+          "target": 8080,
+          "published": "8081",
+          "protocol": "tcp"
+        }
+      ]
+    },
+    "postgres": {
+      "restart": "unless-stopped",
+      "container_name": "healthcare-postgres",
+      "command": null,
+      "entrypoint": null,
+      "environment": {
+        "POSTGRES_DB": "healthcare",
+        "POSTGRES_PASSWORD": "healthcare_dev_only",
+        "POSTGRES_USER": "healthcare"
+      },
+      "image": "postgres:16-alpine",
+      "networks": {
+        "default": null
+      },
+      "volumes": [
+        {
+          "type": "volume",
+          "source": "postgres_data",
+          "target": "/var/lib/postgresql/data",
+          "volume": {}
+        }
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD-SHELL",
+          "pg_isready -U healthcare -d healthcare"
+        ],
+        "timeout": "5s",
+        "interval": "5s",
+        "retries": 10
+      },
+      "ports": [
+        {
+          "mode": "ingress",
+          "target": 5432,
+          "published": "5432",
+          "protocol": "tcp"
+        }
+      ]
+    },
+    "pubsub-emulator": {
+      "restart": "unless-stopped",
+      "container_name": "healthcare-pubsub",
+      "command": [
+        "gcloud",
+        "beta",
+        "emulators",
+        "pubsub",
+        "start",
+        "--host-port=0.0.0.0:8085",
+        "--project=gcloud-learn-498622"
+      ],
+      "entrypoint": null,
+      "image": "gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators",
+      "networks": {
+        "default": null
+      },
+      "ports": [
+        {
+          "mode": "ingress",
+          "target": 8085,
+          "published": "8085",
+          "protocol": "tcp"
+        }
+      ]
+    },
+    "qdrant": {
+      "profiles": [
+        "ai"
+      ],
+      "container_name": "healthcare-qdrant",
+      "command": null,
+      "entrypoint": null,
+      "image": "qdrant/qdrant:v1.13.6",
+      "networks": {
+        "default": null
+      },
+      "volumes": [
+        {
+          "type": "volume",
+          "source": "qdrant_data",
+          "target": "/qdrant/storage",
+          "volume": {}
+        }
+      ],
+      "ports": [
+        {
+          "mode": "ingress",
+          "target": 6333,
+          "published": "6333",
+          "protocol": "tcp"
+        },
+        {
+          "mode": "ingress",
+          "target": 6334,
+          "published": "6334",
+          "protocol": "tcp"
+        }
+      ]
+    },
+    "worker": {
+      "restart": "unless-stopped",
+      "container_name": "healthcare-clinical-worker",
+      "command": [
+        "python",
+        "-m",
+        "app.workers.clinical_worker"
+      ],
+      "entrypoint": null,
+      "environment": {
+        "DATABASE_URL": "postgresql+asyncpg://healthcare:healthcare_dev_only@postgres:5432/healthcare",
+        "EMBEDDING_DIMENSIONS": "768",
+        "EMBEDDING_LOCATION": "us-central1",
+        "EMBEDDING_MODEL": "gemini-embedding-001",
+        "FHIR_BACKEND": "gcp",
+        "GEMINI_MODEL": "gemini-3.8-flash",
+        "GOOGLE_APPLICATION_CREDENTIALS": "/home/appuser/.config/gcloud/application_default_credentials.json",
+        "GOOGLE_CLOUD_FHIR_BASE_URL": "https://healthcare.googleapis.com/v1/projects/gcloud-learn-498622/locations/us-central1/datasets/healthcare-ai-dataset/fhirStores/clinical-fhir-r4/fhir",
+        "GOOGLE_CLOUD_LOCATION": "global",
+        "GOOGLE_CLOUD_PROJECT": "gcloud-learn-498622",
+        "HAPI_FHIR_BASE_URL": "http://hapi-fhir:8080/fhir",
+        "PUBSUB_EMULATOR_HOST": "pubsub-emulator:8085",
+        "PUBSUB_PROJECT_ID": "gcloud-learn-498622",
+        "PUBSUB_SUBSCRIPTION_ID": "clinical-records-sub"
+      },
+      "networks": {
+        "default": null
+      },
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "C:\\Users\\xenca\\AppData\\Roaming/gcloud",
+          "target": "/home/appuser/.config/gcloud",
+          "read_only": true
+        }
+      ],
+      "build": {
+        "context": "C:\\Users\\xenca\\Documents\\gcp\\healthcare",
+        "dockerfile": "Dockerfile"
+      },
+      "depends_on": {
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        },
+        "pubsub-emulator": {
+          "condition": "service_started",
+          "required": true
+        }
+      }
+    }
+  },
+  "volumes": {
+    "fhir_postgres_data": {
+      "name": "healthcare_fhir_postgres_data"
+    },
+    "postgres_data": {
+      "name": "healthcare_postgres_data"
+    },
+    "qdrant_data": {
+      "name": "healthcare_qdrant_data"
+    }
+  }
+}

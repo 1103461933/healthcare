@@ -1,0 +1,414 @@
+diff --git a/app/trials/eligibility_parser.py b/app/trials/eligibility_parser.py
+index 70209ba..f08825d 100644
+--- a/app/trials/eligibility_parser.py
++++ b/app/trials/eligibility_parser.py
+@@ -64,7 +64,7 @@ def parse_eligibility_criteria(raw_text: str | None) -> dict[str, Any]:
+             "inclusion_criteria": [placeholder],
+             "exclusion_criteria": [],
+             "unsupported_criteria": [placeholder],
+-            "parser_version": "8.1.0",
++            "parser_version": "8.1.1",
+         }
+ 
+     active_section: str | None = None
+@@ -154,11 +154,21 @@ def parse_eligibility_criteria(raw_text: str | None) -> dict[str, Any]:
+         for pattern, canonical in DIAGNOSES:
+             for match in list(re.finditer(pattern, remaining, re.I)):
+                 prefix = remaining[max(0, match.start() - 40):match.start()]
+-                # Do not treat a diagnosis named after "except" or a generic
+-                # reference to "other types of diabetes" as a separate criterion.
++                # Do not treat an excluded diagnosis after "except" as positive
++                # evidence for a separate diagnosis criterion.
+                 if re.search(r"\bexcept\s*$", prefix, re.I):
+                     continue
+-                if canonical == "diabetes mellitus" and re.search(r"other types of diabetes", line, re.I):
++                if canonical == "obesity" and re.search(
++                    r"\b(?:treatment|surgery|procedure|therapy)\s+for\s*$", prefix, re.I
++                ):
++                    # "Surgical treatment for obesity" is a procedure criterion,
++                    # not evidence that obesity itself is an exclusion diagnosis.
++                    continue
++                if canonical == "diabetes mellitus" and re.search(
++                    r"\btype\s*(?:1|2|i|ii)\s+diabetes\b", line, re.I
++                ):
++                    # A generic "diabetes mellitus" mention in a line that already
++                    # specifies Type 1 or Type 2 is not a second independent criterion.
+                     continue
+                 parsed.append(_criterion(
+                     f"{active_section[:3].upper()}-{len(target)+len(parsed)+1:03d}", line,
+@@ -185,14 +195,27 @@ def parse_eligibility_criteria(raw_text: str | None) -> dict[str, Any]:
+                 "allergy_present", value=allergy.group(1).lower(),
+             ))
+ 
+-        # A known complex condition or modifier that this parser does not model must
+-        # remain unknown even if another part of the line was recognized.
+-        if not parsed or UNSUPPORTED_SIGNALS.search(line) or re.search(r"\b(?:except|unless|at screening|stable therapy|in the opinion of)\b", line, re.I):
++        # Preserve only the unparsed remainder as an unknown criterion. Keeping the
++        # entire original sentence here duplicated the supported atoms (for example,
++        # age + consent or T2D + HbA1c + stable-therapy requirements) in the score.
++        residual = remaining
++        residual = re.sub(r"\b(?:years?\s+of\s+age|of\s+age|at\s+screening)\b", " ", residual, flags=re.I)
++        residual = re.sub(r"\b(?:and|or|with|who|that|the|a|an)\b", " ", residual, flags=re.I)
++        residual = re.sub(r"[^\w%./+-]+", " ", residual)
++        residual = re.sub(r"\s+", " ", residual).strip(" .,:;-_")
++        needs_human_review = (
++            not parsed
++            or bool(UNSUPPORTED_SIGNALS.search(residual))
++            or bool(re.search(r"\b(?:except|unless|in the opinion of)\b", residual, re.I))
++        )
++        if needs_human_review:
+             counters["unsupported"] += 1
++            description = residual or line
+             item = _criterion(
+-                f"UNSUPPORTED-{counters['unsupported']:03d}", line,
++                f"UNSUPPORTED-{counters['unsupported']:03d}", description,
+                 "unsupported", section=active_section,
+-                reason="This eligibility statement contains requirements not safely normalized by parser 8.1.0.",
++                source_description=line,
++                reason="Unparsed eligibility requirement retained for human review; it is not assumed satisfied.",
+             )
+             unsupported.append(item)
+             target.append(item)
+@@ -207,16 +230,40 @@ def parse_eligibility_criteria(raw_text: str | None) -> dict[str, Any]:
+         inclusion.append(item)
+         unsupported.append(item)
+ 
+-    for prefix, section_items in (("INC", inclusion), ("EXC", exclusion)):
++    def criterion_key(item: dict) -> tuple:
++        kind = item.get("type")
++        if kind == "unsupported":
++            return (kind, re.sub(r"\s+", " ", str(item.get("description", "")).casefold()).strip())
++        fields = ("value", "test", "unit", "min", "max")
++        return (kind, *(str(item.get(field, "")).casefold().strip() for field in fields))
++
++    def dedupe_section(items: list[dict], prefix: str) -> list[dict]:
++        unique: list[dict] = []
++        seen: set[tuple] = set()
++        for item in items:
++            key = criterion_key(item)
++            if key in seen:
++                continue
++            seen.add(key)
++            unique.append(item)
+         supported_index = 0
+-        for item in section_items:
++        for item in unique:
+             if item.get("type") != "unsupported":
+                 supported_index += 1
+                 item["id"] = f"{prefix}-{supported_index:03d}"
++        return unique
++
++    inclusion = dedupe_section(inclusion, "INC")
++    exclusion = dedupe_section(exclusion, "EXC")
++    unsupported = []
++    for item in inclusion + exclusion:
++        if item.get("type") == "unsupported":
++            item["id"] = f"UNSUPPORTED-{len(unsupported) + 1:03d}"
++            unsupported.append(item)
+ 
+     return {
+         "inclusion_criteria": inclusion,
+         "exclusion_criteria": exclusion,
+         "unsupported_criteria": unsupported,
+-        "parser_version": "8.1.0",
++        "parser_version": "8.1.1",
+     }
+diff --git a/app/trials/matching.py b/app/trials/matching.py
+index 3ea5153..acd29aa 100644
+--- a/app/trials/matching.py
++++ b/app/trials/matching.py
+@@ -84,6 +84,11 @@ def _extract_rag_labs(rag_context: list[dict]) -> list[dict]:
+                     "source": "clinical_document_rag",
+                     "document_id": document_id or None,
+                     "title": document.get("title"),
++                    "source_documents": document.get("source_documents") or ([{
++                        "document_id": document_id or None,
++                        "title": document.get("title"),
++                        "source": document.get("source"),
++                    }]),
+                     "evidence_text": match.group(0).strip(),
+                 })
+     return extracted
+@@ -261,6 +266,28 @@ def _evaluate_criterion(criterion: dict, facts: dict, age: int | None, rag_conte
+     return result
+ 
+ 
++def _criterion_fingerprint(criterion: dict) -> tuple:
++    """Stable semantic key so repeated registry wording cannot inflate the score."""
++    kind = str(criterion.get("type") or "").casefold()
++    if kind == "unsupported":
++        description = _normalize(criterion.get("description"))
++        return (kind, description)
++    fields = ("value", "test", "unit", "min", "max")
++    return (kind, *(str(criterion.get(field, "")).casefold().strip() for field in fields))
++
++
++def _dedupe_criteria(criteria: list[dict]) -> list[dict]:
++    unique: list[dict] = []
++    seen: set[tuple] = set()
++    for criterion in criteria:
++        key = _criterion_fingerprint(criterion)
++        if key in seen:
++            continue
++        seen.add(key)
++        unique.append(criterion)
++    return unique
++
++
+ class ClinicalTrialMatchingAgent:
+     """Explainable, deterministic matching against synthetic or normalized trial records."""
+ 
+@@ -303,8 +330,10 @@ class ClinicalTrialMatchingAgent:
+         matches = []
+         selected_catalog = catalog if catalog is not None else self.catalog
+         for trial in selected_catalog[:top_k]:
+-            inclusion = [_evaluate_criterion(c, facts, age, rag_results) for c in trial.get("inclusion_criteria", [])]
+-            exclusion = [_evaluate_criterion(c, facts, age, rag_results) for c in trial.get("exclusion_criteria", [])]
++            unique_inclusion = _dedupe_criteria(trial.get("inclusion_criteria", []))
++            unique_exclusion = _dedupe_criteria(trial.get("exclusion_criteria", []))
++            inclusion = [_evaluate_criterion(c, facts, age, rag_results) for c in unique_inclusion]
++            exclusion = [_evaluate_criterion(c, facts, age, rag_results) for c in unique_exclusion]
+             inclusion_met = sum(x["status"] == "met" for x in inclusion)
+             inclusion_not_met = sum(x["status"] == "not_met" for x in inclusion)
+             inclusion_unknown = sum(x["status"] == "unknown" for x in inclusion)
+@@ -312,7 +341,8 @@ class ClinicalTrialMatchingAgent:
+             exclusion_unknown = sum(x["status"] == "unknown" for x in exclusion)
+             exclusion_cleared = sum(x["status"] == "not_met" for x in exclusion)
+             denominator = len(inclusion) + len(exclusion)
+-            score = round(100 * (inclusion_met + exclusion_cleared) / denominator) if denominator else 0
++            numerator = inclusion_met + exclusion_cleared
++            score = round(100 * numerator / denominator) if denominator else 0
+             if exclusion_triggered or inclusion_not_met:
+                 assessment = "not_potential_match"
+             elif inclusion_unknown or exclusion_unknown:
+@@ -328,8 +358,18 @@ class ClinicalTrialMatchingAgent:
+                 "summary": trial.get("summary"),
+                 "assessment": assessment,
+                 "matching_score": score,
+-                "score_explanation": "Evidence coverage score: satisfied inclusion criteria plus explicitly cleared exclusion criteria divided by all criteria. Unknown criteria are not treated as satisfied.",
++                "score_explanation": (
++                    f"Evidence coverage = {numerator}/{denominator} unique criteria "
++                    f"({score}%). Numerator counts satisfied inclusion criteria and explicitly "
++                    "cleared exclusion criteria; unknown criteria are not counted as satisfied. "
++                    "This is evidence coverage, not a probability of eligibility."
++                ),
+                 "criteria_summary": {
++                    "inclusion_total": len(inclusion),
++                    "exclusion_total": len(exclusion),
++                    "criteria_total": denominator,
++                    "evidence_coverage_numerator": numerator,
++                    "evidence_coverage_denominator": denominator,
+                     "inclusion_met": inclusion_met,
+                     "inclusion_not_met": inclusion_not_met,
+                     "inclusion_unknown": inclusion_unknown,
+@@ -362,10 +402,37 @@ class ClinicalTrialMatchingAgent:
+ 
+ 
+ def _dedupe_rag_results(results: list[dict]) -> list[dict]:
+-    unique: dict[tuple[str, str], dict] = {}
++    """Collapse identical retrieved text while retaining every source reference.
++
++    Distinct source documents with identical content should not be counted as
++    independent clinical evidence, but their provenance remains auditable.
++    """
++    unique: dict[str, dict] = {}
+     for item in results:
+-        key = (str(item.get("document_id") or ""), _normalize(item.get("text")))
+-        current = unique.get(key)
+-        if current is None or float(item.get("score") or 0) > float(current.get("score") or 0):
+-            unique[key] = item
++        normalized_text = _normalize(item.get("text"))
++        if not normalized_text:
++            continue
++        source = {
++            "document_id": item.get("document_id"),
++            "title": item.get("title"),
++            "source": item.get("source"),
++            "score": item.get("score"),
++        }
++        current = unique.get(normalized_text)
++        if current is None:
++            current = dict(item)
++            current["source_documents"] = [source]
++            unique[normalized_text] = current
++            continue
++        known = {
++            (x.get("document_id"), x.get("title"), x.get("source"))
++            for x in current.get("source_documents", [])
++        }
++        source_key = (source.get("document_id"), source.get("title"), source.get("source"))
++        if source_key not in known:
++            current.setdefault("source_documents", []).append(source)
++        if float(item.get("score") or 0) > float(current.get("score") or 0):
++            best_sources = current.get("source_documents", [])
++            current.update(item)
++            current["source_documents"] = best_sources
+     return list(unique.values())
+diff --git a/docs/PHASE8.1.1-MATCHING-QUALITY-IMPROVEMENTS.md b/docs/PHASE8.1.1-MATCHING-QUALITY-IMPROVEMENTS.md
+new file mode 100644
+index 0000000..e74fbc0
+--- /dev/null
++++ b/docs/PHASE8.1.1-MATCHING-QUALITY-IMPROVEMENTS.md
+@@ -0,0 +1,51 @@
++# Phase 8.1.1 – Clinical Trial Matching Quality Improvements
++
++## Purpose
++
++Improve the reliability and auditability of the Phase 8.1 real-study matching workflow without changing its API contract, database schema, Terraform resources, Docker Compose services, credentials, or persistent volumes.
++
++## Changes
++
++### 1. Eligibility parser 8.1.1
++
++- Avoids emitting a generic `diabetes mellitus` criterion when a line already specifies Type 1 or Type 2 diabetes.
++- Deduplicates equivalent normalized criteria across repeated registry wording.
++- Keeps the supported atomic criteria (for example, age, diagnosis, and HbA1c) while preserving only the unparsed residual as an `unsupported` criterion.
++- Retains the original source sentence in `source_description` for auditability.
++- Keeps unsupported or partially understood requirements as `unknown`; it does not infer that they are satisfied.
++
++### 2. Clinical RAG evidence provenance
++
++- Collapses identical retrieved text across different document IDs so identical note content is not treated as independent evidence.
++- Retains all contributing source document references in `source_documents`.
++- Extracted laboratory evidence includes its source-document references.
++- Original Qdrant points and GCS objects are not deleted or modified.
++
++### 3. Matching and score explanation
++
++- Deduplicates semantically equivalent criteria before evaluation, including criteria supplied by external catalogs.
++- Calculates the evidence coverage score from unique criteria only.
++- Exposes numerator, denominator, and unique inclusion/exclusion totals in `criteria_summary`.
++- Clarifies that evidence coverage is not a probability of eligibility.
++
++### 4. Tests
++
++New tests cover parser deduplication, preservation of unparsed residual requirements, merged RAG provenance, and score calculations using unique criteria.
++
++## API compatibility
++
++The existing endpoint remains:
++
++`POST /api/v1/clinical/trial-matches/real`
++
++Request fields remain `patient_reference` and `nct_id`. Existing response fields remain available; additional score breakdown fields and source provenance are additive. Parser version is reported as `8.1.1`.
++
++## Deployment
++
++Apply `PHASE8.1.1-INTEGRATION.patch` from the project root, run the focused tests and compile check, then rebuild and recreate only the API container.
++
++No database migration is required. Do not run `terraform destroy`, remove Docker volumes, or clear Qdrant/GCS data as part of this phase.
++
++## Safety and limitations
++
++This is research-support software using synthetic patient data for development. It is not a clinical eligibility determination or medical advice. Unsupported criteria remain unknown and must be reviewed by qualified research staff against the original registry protocol and source records.
+diff --git a/tests/test_eligibility_parser.py b/tests/test_eligibility_parser.py
+index 768f5db..7e14555 100644
+--- a/tests/test_eligibility_parser.py
++++ b/tests/test_eligibility_parser.py
+@@ -48,3 +48,57 @@ def test_parser_does_not_misread_type_two_exception_as_exclusion():
+     )
+     diagnoses = [item.get("value") for item in parsed["exclusion_criteria"] if item["type"] == "diagnosis_present"]
+     assert diagnoses == ["type 1 diabetes mellitus"]
++
++
++def test_parser_811_deduplicates_subtype_diagnosis_and_keeps_only_unparsed_residual():
++    raw = """Inclusion Criteria:
++    1. Age ≥18 years of age at the time of signing the informed consent.
++    2. Have Type 2 Diabetes Mellitus according to the American Diabetes Association, with HbA1c ≥ 7% to ≤ 11% at screening, on stable therapy for the last 3 months. Type 2 Diabetes Mellitus may be treated with oral agents EXCEPT DPP-4 inhibitors.
++    Exclusion Criteria:
++    1. Have Type 1 Diabetes Mellitus.
++    """
++    parsed = parse_eligibility_criteria(raw)
++    assert parsed["parser_version"] == "8.1.1"
++
++    inclusion = parsed["inclusion_criteria"]
++    diagnoses = [x for x in inclusion if x["type"] == "diagnosis_present"]
++    labs = [x for x in inclusion if x["type"] == "lab_range"]
++    unsupported = [x for x in inclusion if x["type"] == "unsupported"]
++
++    assert len(diagnoses) == 1
++    assert diagnoses[0]["value"] == "type 2 diabetes mellitus"
++    assert len(labs) == 1
++    assert len(unsupported) == 2  # consent + stable therapy/medication exceptions
++    assert all(x["description"] != x.get("source_description") for x in unsupported)
++    assert len(parsed["unsupported_criteria"]) == len(unsupported) + 0
++
++
++def test_parser_deduplicates_repeated_supported_criteria_across_lines():
++    parsed = parse_eligibility_criteria(
++        "Inclusion Criteria:\n"
++        "1. Type 2 diabetes mellitus.\n"
++        "2. Type 2 diabetes mellitus.\n"
++        "Exclusion Criteria:\n"
++        "1. Type 1 diabetes mellitus."
++    )
++    diagnoses = [x for x in parsed["inclusion_criteria"] if x["type"] == "diagnosis_present"]
++    assert len(diagnoses) == 1
++
++
++def test_parser_does_not_turn_surgery_for_obesity_into_obesity_diagnosis():
++    parsed = parse_eligibility_criteria(
++        "Exclusion Criteria:\n"
++        "1. Have a prior or planned surgical treatment for obesity such as gastric sleeve."
++    )
++    diagnoses = [x for x in parsed["exclusion_criteria"] if x["type"] == "diagnosis_present"]
++    assert diagnoses == []
++    assert any(x["type"] == "unsupported" for x in parsed["exclusion_criteria"])
++
++
++def test_parser_uses_globally_unique_unsupported_ids_across_sections():
++    parsed = parse_eligibility_criteria(
++        "Inclusion Criteria:\nBMI >= 27 kg/m2.\n"
++        "Exclusion Criteria:\nHistory of pancreatitis."
++    )
++    ids = [x["id"] for x in parsed["unsupported_criteria"]]
++    assert len(ids) == len(set(ids))
+diff --git a/tests/test_trial_matching.py b/tests/test_trial_matching.py
+index 1e0abe4..2e00962 100644
+--- a/tests/test_trial_matching.py
++++ b/tests/test_trial_matching.py
+@@ -4,6 +4,7 @@ from app.trials.matching import (
+     ClinicalTrialMatchingAgent,
+     _collect_clinical_facts,
+     _evaluate_criterion,
++    _dedupe_rag_results,
+ )
+ 
+ 
+@@ -157,3 +158,36 @@ def test_structured_age_maximum_is_evaluated():
+         46,
+     )
+     assert result["status"] == "met"
++
++
++def test_rag_deduplication_merges_provenance_for_identical_text():
++    text = "Patient has Type 2 diabetes mellitus."
++    results = _dedupe_rag_results([
++        {"document_id": "doc-a", "title": "Note A", "source": "a.txt", "text": text, "score": 0.8},
++        {"document_id": "doc-b", "title": "Note B", "source": "b.txt", "text": text, "score": 0.9},
++    ])
++    assert len(results) == 1
++    assert results[0]["score"] == 0.9
++    assert {x["document_id"] for x in results[0]["source_documents"]} == {"doc-a", "doc-b"}
++
++
++@pytest.mark.asyncio
++async def test_matching_score_uses_unique_semantic_criteria_and_exposes_breakdown():
++    trial = {
++        "trial_id": "NCT00000002",
++        "title": "Duplicate criteria test",
++        "inclusion_criteria": [
++            {"id": "INC-1", "type": "diagnosis_present", "value": "type 2 diabetes mellitus", "description": "T2D"},
++            {"id": "INC-2", "type": "diagnosis_present", "value": "type 2 diabetes mellitus", "description": "Repeated T2D wording"},
++            {"id": "INC-3", "type": "lab_range", "test": "hba1c", "min": 7, "max": 11, "unit": "%", "description": "HbA1c range"},
++        ],
++        "exclusion_criteria": [],
++    }
++    agent = ClinicalTrialMatchingAgent(fhir_client=FakeFHIR(), rag_agent=FakeRAG())
++    result = await agent.match("PAT-SYN-005", catalog=[trial], catalog_type="clinicaltrials.gov")
++    match = result["matches"][0]
++    assert len(match["inclusion_criteria"]) == 2
++    assert match["criteria_summary"]["criteria_total"] == 2
++    assert match["criteria_summary"]["evidence_coverage_numerator"] == 2
++    assert match["criteria_summary"]["evidence_coverage_denominator"] == 2
++    assert match["matching_score"] == 100

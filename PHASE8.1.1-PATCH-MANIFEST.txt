@@ -1,0 +1,40 @@
+PHASE 8.1.1 – CLINICAL TRIAL MATCHING QUALITY IMPROVEMENTS
+
+Files changed by PHASE8.1.1-INTEGRATION.patch:
+- app/trials/eligibility_parser.py
+- app/trials/matching.py
+- tests/test_eligibility_parser.py
+- tests/test_trial_matching.py
+- docs/PHASE8.1.1-MATCHING-QUALITY-IMPROVEMENTS.md
+
+Prerequisite:
+- Phase 8.1 must already be installed and deployed.
+- Existing Phase 8 ClinicalTrials.gov integration must be present.
+
+Changes:
+- Parser version 8.1.1.
+- Suppresses generic diabetes duplicates when Type 1/Type 2 is explicit.
+- Avoids interpreting "surgical treatment for obesity" as an obesity diagnosis.
+- Deduplicates equivalent criteria and keeps only unparsed residual text as unsupported.
+- Preserves original source descriptions for audit.
+- Deduplicates identical RAG text while retaining source document provenance.
+- Deduplicates semantic criteria before scoring.
+- Adds score numerator/denominator and unique criterion totals.
+
+Validation performed in the patch build environment:
+- 23 focused tests passed.
+- python -m compileall -q app tests passed.
+- git diff --check passed.
+- Patch applied successfully to a clean Phase 8.1 baseline worktree.
+
+Deployment:
+1. Extract ZIP into the healthcare project root.
+2. Run: git apply PHASE8.1.1-INTEGRATION.patch
+3. Run focused tests and compileall (commands in the deployment guide).
+4. Rebuild and recreate only the API service.
+
+No Docker Compose, Terraform, database schema, GCP resource, credential, or volume changes.
+Do not delete PostgreSQL, Qdrant, or GCS data.
+
+Safety:
+This is research-support software for synthetic-data development. It is not a clinical eligibility determination or medical advice. Unsupported criteria remain unknown and require qualified human review.

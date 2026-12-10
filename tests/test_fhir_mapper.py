@@ -1,83 +1,71 @@
-﻿import pytest
-
-from app.fhir.mapper import map_clinical_abstraction
+﻿from app.fhir.mapper import (
+    map_clinical_abstraction,
+    map_clinical_abstraction_with_warnings,
+    map_diagnosis,
+    map_medication,
+    map_allergy,
+    map_laboratory_result,
+)
 
 
 def test_maps_diagnosis_to_condition():
-    abstraction = {
-        "diagnoses": [
-            {
-                "name": "Asthma",
-                "evidence": "Synthetic patient history",
-                "confidence": 0.95,
-            }
-        ]
+    diagnosis = {
+        "name": "Type 2 Diabetes",
+        "evidence": "Patient has elevated glucose levels.",
     }
 
-    resources = map_clinical_abstraction(abstraction, "1000")
+    resource = map_diagnosis(diagnosis, "patient-123")
 
-    assert len(resources) == 1
-    assert resources[0]["resourceType"] == "Condition"
-    assert resources[0]["subject"]["reference"] == "Patient/1000"
-    assert resources[0]["code"]["text"] == "Asthma"
+    assert resource["resourceType"] == "Condition"
+    assert resource["subject"]["reference"] == "Patient/patient-123"
+    assert resource["code"]["text"] == "Type 2 Diabetes"
+    assert resource["note"][0]["text"] == (
+        "Patient has elevated glucose levels."
+    )
 
 
 def test_maps_medication_to_medication_statement():
-    abstraction = {
-        "medications": [
-            {
-                "name": "Albuterol",
-                "dosage": "90 mcg",
-                "frequency": "As needed",
-            }
-        ]
+    medication = {
+        "name": "Metformin",
+        "dosage": "500 mg",
+        "frequency": "Twice daily",
+        "evidence": "Prescribed by physician.",
     }
 
-    resources = map_clinical_abstraction(abstraction, "1000")
+    resource = map_medication(medication, "patient-123")
 
-    medication = resources[0]
-
-    assert medication["resourceType"] == "MedicationStatement"
-    assert medication["status"] == "unknown"
-    assert medication["subject"]["reference"] == "Patient/1000"
-    assert medication["medicationCodeableConcept"]["text"] == "Albuterol"
-    assert "90 mcg" in medication["dosage"][0]["text"]
+    assert resource["resourceType"] == "MedicationStatement"
+    assert resource["status"] == "unknown"
+    assert resource["subject"]["reference"] == "Patient/patient-123"
+    assert resource["medicationCodeableConcept"]["text"] == "Metformin"
+    assert resource["dosage"][0]["text"] == "500 mg, Twice daily"
+    assert resource["note"][0]["text"] == "Prescribed by physician."
 
 
 def test_maps_allergy_to_allergy_intolerance():
-    abstraction = {
-        "allergies": [
-            {
-                "substance": "Penicillin",
-                "clinical_status": "active",
-                "reaction": "Rash",
-            }
-        ]
+    allergy = {
+        "substance": "Penicillin",
+        "clinical_status": "active",
+        "reaction": "Skin rash",
+        "evidence": "Patient reported allergic reaction.",
     }
 
-    resources = map_clinical_abstraction(abstraction, "1000")
+    resource = map_allergy(allergy, "patient-123")
 
-    allergy = resources[0]
-
-    assert allergy["resourceType"] == "AllergyIntolerance"
-    assert allergy["patient"]["reference"] == "Patient/1000"
-    assert allergy["code"]["text"] == "Penicillin"
-
+    assert resource["resourceType"] == "AllergyIntolerance"
+    assert resource["patient"]["reference"] == "Patient/patient-123"
+    assert resource["code"]["text"] == "Penicillin"
+    assert resource["clinicalStatus"]["coding"][0]["code"] == "active"
     assert (
-        allergy["clinicalStatus"]["coding"][0]["system"]
-        == "http://terminology.hl7.org/CodeSystem/"
-        "allergyintolerance-clinical"
+        resource["reaction"][0]["manifestation"][0]["text"]
+        == "Skin rash"
     )
-
-    assert allergy["clinicalStatus"]["coding"][0]["code"] == "active"
-
-    assert (
-        allergy["reaction"][0]["manifestation"][0]["text"]
-        == "Rash"
+    assert resource["note"][0]["text"] == (
+        "Patient reported allergic reaction."
     )
 
 
-def test_allergy_without_clinical_status_is_rejected():
+def test_allergy_without_clinical_status_is_skipped_with_warning():
     abstraction = {
         "allergies": [
             {
@@ -87,40 +75,47 @@ def test_allergy_without_clinical_status_is_rejected():
         ]
     }
 
-    with pytest.raises(ValueError, match="clinical_status"):
-        map_clinical_abstraction(abstraction, "1000")
+    resources, warnings = map_clinical_abstraction_with_warnings(
+        abstraction,
+        "patient-123",
+    )
+
+    assert resources == []
+    assert len(warnings) == 1
+    assert "Penicillin" in warnings[0]
+    assert "Human review is required" in warnings[0]
 
 
 def test_maps_laboratory_result_to_observation():
-    abstraction = {
-        "laboratory_results": [
-            {
-                "test_name": "Hemoglobin",
-                "value": "14",
-                "unit": "g/dL",
-                "reference_range": "12-16 g/dL",
-            }
-        ]
+    laboratory_result = {
+        "test_name": "Blood Glucose",
+        "value": 120,
+        "unit": "mg/dL",
+        "reference_range": "70-100 mg/dL",
+        "evidence": "Laboratory report.",
     }
 
-    resources = map_clinical_abstraction(abstraction, "1000")
+    resource = map_laboratory_result(
+        laboratory_result,
+        "patient-123",
+    )
 
-    observation = resources[0]
-
-    assert observation["resourceType"] == "Observation"
-    assert observation["status"] == "unknown"
-    assert observation["subject"]["reference"] == "Patient/1000"
-    assert observation["code"]["text"] == "Hemoglobin"
-    assert observation["valueString"] == "14 g/dL"
+    assert resource["resourceType"] == "Observation"
+    assert resource["status"] == "unknown"
+    assert resource["subject"]["reference"] == "Patient/patient-123"
+    assert resource["code"]["text"] == "Blood Glucose"
+    assert resource["valueString"] == "120 mg/dL"
+    assert resource["referenceRange"][0]["text"] == "70-100 mg/dL"
+    assert resource["note"][0]["text"] == "Laboratory report."
 
 
 def test_maps_all_four_resource_types():
     abstraction = {
         "diagnoses": [
-            {"name": "Asthma", "confidence": 0.95}
+            {"name": "Type 2 Diabetes"}
         ],
         "medications": [
-            {"name": "Albuterol"}
+            {"name": "Metformin"}
         ],
         "allergies": [
             {
@@ -129,16 +124,24 @@ def test_maps_all_four_resource_types():
             }
         ],
         "laboratory_results": [
-            {"test_name": "Hemoglobin"}
+            {
+                "test_name": "Blood Glucose",
+                "value": 120,
+            }
         ],
     }
 
-    resources = map_clinical_abstraction(abstraction, "1000")
+    resources = map_clinical_abstraction(
+        abstraction,
+        "patient-123",
+    )
 
     resource_types = [
-        resource["resourceType"] for resource in resources
+        resource["resourceType"]
+        for resource in resources
     ]
 
+    assert len(resources) == 4
     assert resource_types == [
         "Condition",
         "MedicationStatement",
@@ -148,7 +151,10 @@ def test_maps_all_four_resource_types():
 
 
 def test_empty_abstraction_returns_empty_list():
-    resources = map_clinical_abstraction({}, "1000")
+    resources = map_clinical_abstraction(
+        {},
+        "patient-123",
+    )
 
     assert resources == []
 
@@ -156,26 +162,61 @@ def test_empty_abstraction_returns_empty_list():
 def test_optional_fields_can_be_missing():
     abstraction = {
         "diagnoses": [
-            {"name": "Asthma", "confidence": 0.8}
+            {"name": "Hypertension"}
         ],
         "medications": [
-            {"name": "Albuterol"}
+            {"name": "Lisinopril"}
         ],
         "allergies": [
             {
-                "substance": "Penicillin",
+                "substance": "Latex",
                 "clinical_status": "active",
             }
         ],
         "laboratory_results": [
-            {"test_name": "Hemoglobin"}
+            {"test_name": "Cholesterol"}
         ],
     }
 
-    resources = map_clinical_abstraction(abstraction, "1000")
+    resources = map_clinical_abstraction(
+        abstraction,
+        "patient-123",
+    )
 
     assert len(resources) == 4
-    assert "evidence" not in resources[0]
+    assert "note" not in resources[0]
     assert "dosage" not in resources[1]
     assert "reaction" not in resources[2]
     assert "valueString" not in resources[3]
+
+
+def test_invalid_allergy_does_not_block_other_resources():
+    abstraction = {
+        "medications": [
+            {
+                "name": "Metformin",
+                "dosage": "500 mg",
+                "frequency": "Twice daily",
+            }
+        ],
+        "allergies": [
+            {
+                "substance": "Penicillin",
+                "reaction": "Rash",
+            }
+        ],
+    }
+
+    resources, warnings = map_clinical_abstraction_with_warnings(
+        abstraction,
+        "patient-123",
+    )
+
+    assert len(resources) == 1
+    assert resources[0]["resourceType"] == "MedicationStatement"
+    assert (
+        resources[0]["medicationCodeableConcept"]["text"]
+        == "Metformin"
+    )
+    assert len(warnings) == 1
+    assert "Penicillin" in warnings[0]

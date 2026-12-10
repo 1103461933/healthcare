@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements-phase2.txt
 
 # Copy application source code
 COPY app ./app
+COPY data ./data
 
 # Create non-root user
 RUN useradd --create-home appuser && \

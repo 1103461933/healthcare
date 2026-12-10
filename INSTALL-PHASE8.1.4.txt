@@ -1,0 +1,13 @@
+# Phase 8.1.4 installation
+
+1. Extract this ZIP at the repository root (`C:\Users\...\healthcare`).
+2. Review `git status --short`.
+3. Run the new focused tests:
+   `python -m pytest -q tests/test_phase814_compound_logic.py`
+4. Run the existing focused test suite plus the new test:
+   `python -m pytest -q tests/test_eligibility_parser.py tests/test_real_trial_matching_schema.py tests/test_trial_matching.py tests/test_clinicaltrials_client.py tests/test_phase814_compound_logic.py`
+5. Run `python -m compileall -q app tests`.
+6. Only if all tests pass, rebuild and recreate the API container.
+
+This is a file-replacement patch. Do not run `git apply`.
+Do not delete or recreate Docker volumes.

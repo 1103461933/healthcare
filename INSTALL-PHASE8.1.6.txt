@@ -1,0 +1,18 @@
+Phase 8.1.6 - Age-bound parser fix
+
+Replace these files at the repository root:
+  app/trials/eligibility_parser.py
+  tests/test_eligibility_parser.py
+
+Changes:
+- Adds strict lower age bound parsing: Age < N / Age less than N -> age_lt.
+- Adds strict upper age bound parsing: Age > N / Age greater than N -> age_gt.
+- Adds inclusive upper age bound parsing: Age <= N / Age at most N -> age_max.
+- Keeps Age >= N -> age_min.
+- Preserves Phase 8.1.5 diabetes OR parsing and medication_not_present criteria.
+- Updates parser version to 8.1.6.
+- Updates regression tests to assert medication_not_present, the criterion type implemented by the parser.
+
+No changes to matching.py, Docker, Terraform, GCP, FHIR, PostgreSQL, Qdrant, credentials, or .env.
+
+Apply by extracting the ZIP at the repository root. Do not use git apply.

@@ -1,0 +1,38 @@
+Healthcare AI Platform — Phase 8.1 patch
+
+Purpose:
+- Match one FHIR patient against one real ClinicalTrials.gov study using its NCT ID.
+- Add a conservative deterministic eligibility parser.
+- Reuse the existing FHIR + patient-scoped Qdrant RAG retrieval and trial matching engine.
+- Persist the real-trial match run in the existing PostgreSQL clinical_trial_match_runs table.
+- Preserve the synthetic matching endpoint and catalog.
+
+Files changed/added:
+- app/main.py
+- app/routers/real_trial_matching.py (new)
+- app/schemas/real_trial_matching.py (new)
+- app/trials/eligibility_parser.py (new)
+- app/trials/matching.py
+- tests/test_trial_matching.py
+- tests/test_eligibility_parser.py (new)
+- tests/test_real_trial_matching_schema.py (new)
+- docs/PHASE8.1-REAL-CLINICAL-TRIAL-MATCHING.md (new)
+
+Installation:
+1. Extract this ZIP into the project root.
+2. Run from the project root:
+   git apply PHASE8.1-INTEGRATION.patch
+3. Run the targeted tests and deploy the API using the commands in the phase instructions.
+
+No .env, credentials, Docker Compose, Terraform, GCP resources, or database volumes are changed.
+No database schema migration is required; the endpoint reuses the existing clinical_trial_registry and clinical_trial_match_runs tables.
+
+Validation performed against a reconstructed Phase 8 project baseline:
+- 17 targeted tests passed.
+- python -m compileall -q app tests passed.
+- Patch application to the Phase 8 baseline passed.
+
+Important limitations:
+- The parser only evaluates a limited allowlist of criteria. Unsupported criteria remain unknown and are returned for human review.
+- The endpoint does not send patient data to ClinicalTrials.gov. It fetches the public study by NCT ID.
+- The workflow is research support only and is not a clinical eligibility determination.

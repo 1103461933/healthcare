@@ -1,0 +1,64 @@
+--- a/app/main.py
++++ b/app/main.py
+@@ -66,3 +66,6 @@
+ from app.routers.trial_matching import router as trial_matching_router
+ 
+ app.include_router(trial_matching_router)
++
++from app.routers.clinical_trials import router as clinical_trials_router
++app.include_router(clinical_trials_router)
+--- a/app/database.py
++++ b/app/database.py
+@@ -298,3 +298,52 @@
+         result = await connection.execute(query)
+         record = result.mappings().first()
+     return dict(record) if record else None
++
++# ---------------------------------------------------------------------
++# ClinicalTrials.gov registry cache (public study records only)
++# ---------------------------------------------------------------------
++
++clinical_trial_registry = Table(
++    "clinical_trial_registry",
++    metadata,
++    Column("nct_id", String(16), primary_key=True),
++    Column("record", JSON().with_variant(JSONB, "postgresql"), nullable=False),
++    Column(
++        "updated_at",
++        DateTime(timezone=True),
++        nullable=False,
++        server_default=func.now(),
++        onupdate=func.now(),
++    ),
++)
++
++
++async def cache_clinical_trial_records(records: list[dict]) -> None:
++    if not records:
++        return
++    values = []
++    for record in records:
++        protocol = record.get("protocolSection") or {}
++        identification = protocol.get("identificationModule") or {}
++        nct_id = identification.get("nctId")
++        if nct_id:
++            values.append({"nct_id": nct_id, "record": record})
++    if not values:
++        return
++    statement = pg_insert(clinical_trial_registry).values(values)
++    statement = statement.on_conflict_do_update(
++        index_elements=[clinical_trial_registry.c.nct_id],
++        set_={"record": statement.excluded.record, "updated_at": func.now()},
++    )
++    async with engine.begin() as connection:
++        await connection.execute(statement)
++
++
++async def get_cached_clinical_trial(nct_id: str) -> dict | None:
++    query = select(clinical_trial_registry).where(
++        clinical_trial_registry.c.nct_id == nct_id
++    )
++    async with engine.connect() as connection:
++        result = await connection.execute(query)
++        record = result.mappings().first()
++    return dict(record) if record else None

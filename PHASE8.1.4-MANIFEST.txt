@@ -1,0 +1,22 @@
+Phase 8.1.4 – Compound Criteria and Exclusion Logic
+
+REPLACE:
+- app/trials/eligibility_parser.py
+- app/trials/matching.py
+
+ADD:
+- tests/test_phase814_compound_logic.py
+- docs/PHASE8.1.4-COMPOUND-LOGIC.md
+- INSTALL-PHASE8.1.4.txt
+
+Parser version: 8.1.4
+Focused tests authored for this patch: 12 passed.
+Python compileall: successful.
+
+No changes to:
+- Docker Compose
+- Dockerfile or Python dependencies
+- Terraform or GCP resources
+- PostgreSQL schema/data
+- Qdrant collections or volumes
+- ADC credentials or .env

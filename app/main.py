@@ -33,6 +33,10 @@ app = FastAPI(
 app.include_router(clinical_router)
 app.include_router(chat_router)
 
+from app.routers.clinical_workflow import router as clinical_workflow_router
+
+app.include_router(clinical_workflow_router)
+
 
 @app.get("/health", tags=["operations"])
 async def health():
@@ -58,3 +62,13 @@ async def ready():
             "status": "not_ready",
             "database": "unavailable",
         }
+
+from app.routers.trial_matching import router as trial_matching_router
+
+app.include_router(trial_matching_router)
+
+from app.routers.clinical_trials import router as clinical_trials_router
+app.include_router(clinical_trials_router)
+
+from app.routers.real_trial_matching import router as real_trial_matching_router
+app.include_router(real_trial_matching_router)

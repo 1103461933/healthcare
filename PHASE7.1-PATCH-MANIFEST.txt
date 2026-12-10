@@ -1,0 +1,10 @@
+PHASE 7.1 - MATCHING QUALITY FIXES
+
+Overlay these files onto the project root, preserving the folder structure:
+- app/trials/matching.py
+- data/synthetic_clinical_trials.json
+- tests/test_trial_matching.py
+- docs/PHASE7.1-MATCHING-QUALITY-FIXES.md
+
+No database schema migration, Docker Compose change, secret, or volume change is required.
+The existing trial match endpoint and PostgreSQL persistence are unchanged.

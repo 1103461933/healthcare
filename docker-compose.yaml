@@ -32,13 +32,12 @@ services:
       EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-768}
       EMBEDDING_LOCATION: ${EMBEDDING_LOCATION:-us-central1}
 
-      # FHIR backend used by the conversational retrieval tools
-      FHIR_BACKEND: ${FHIR_BACKEND:-hapi}
+      # Google Cloud Healthcare API - FHIR R4
+      FHIR_BACKEND: ${FHIR_BACKEND:-gcp}
       HAPI_FHIR_BASE_URL: http://hapi-fhir:8080/fhir
       GOOGLE_CLOUD_FHIR_BASE_URL: ${GOOGLE_CLOUD_FHIR_BASE_URL}
 
-      # Pub/Sub Emulator
-      PUBSUB_EMULATOR_HOST: pubsub-emulator:8085
+      # Google Cloud Pub/Sub - Production
       PUBSUB_PROJECT_ID: ${GOOGLE_CLOUD_PROJECT}
 
     ports:
@@ -53,8 +52,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      pubsub-emulator:
-        condition: service_started
 
     restart: unless-stopped
 
@@ -80,18 +77,17 @@ services:
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
       GOOGLE_APPLICATION_CREDENTIALS: /home/appuser/.config/gcloud/application_default_credentials.json
 
-      # Clinical RAG / Vertex AI Embeddings
+      # Clinical RAG / Qdrant / Vertex AI Embeddings
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
       EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-768}
       EMBEDDING_LOCATION: ${EMBEDDING_LOCATION:-us-central1}
 
-      # Pub/Sub Emulator
-      PUBSUB_EMULATOR_HOST: pubsub-emulator:8085
+      # Google Cloud Pub/Sub - Production
       PUBSUB_PROJECT_ID: ${GOOGLE_CLOUD_PROJECT}
       PUBSUB_SUBSCRIPTION_ID: clinical-records-sub
 
-      # HAPI FHIR
-      FHIR_BACKEND: ${FHIR_BACKEND:-hapi}
+      # Google Cloud Healthcare API - FHIR R4
+      FHIR_BACKEND: ${FHIR_BACKEND:-gcp}
       HAPI_FHIR_BASE_URL: http://hapi-fhir:8080/fhir
       GOOGLE_CLOUD_FHIR_BASE_URL: ${GOOGLE_CLOUD_FHIR_BASE_URL}
 
@@ -104,8 +100,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      pubsub-emulator:
-        condition: service_started
 
     restart: unless-stopped
 
@@ -137,10 +131,13 @@ services:
 
   # --------------------------------------------------
   # Google Cloud Pub/Sub Emulator
+  # Only enabled with --profile local-emulator
   # --------------------------------------------------
   pubsub-emulator:
     image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
     container_name: healthcare-pubsub
+    profiles:
+      - local-emulator
 
     command:
       - gcloud
@@ -162,7 +159,8 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.13.6
     container_name: healthcare-qdrant
-    profiles: ["ai"]
+    profiles:
+      - ai
 
     ports:
       - "6333:6333"
@@ -171,13 +169,16 @@ services:
     volumes:
       - qdrant_data:/qdrant/storage
 
+    restart: unless-stopped
+
   # --------------------------------------------------
-  # HAPI FHIR - Healthcare Interoperability
+  # HAPI FHIR - Local Healthcare Interoperability
   # --------------------------------------------------
   hapi-fhir:
     image: hapiproject/hapi:latest
     container_name: healthcare-hapi-fhir
-    profiles: ["healthcare"]
+    profiles:
+      - healthcare
 
     ports:
       - "8081:8080"
@@ -205,7 +206,8 @@ services:
   fhir-postgres:
     image: postgres:16-alpine
     container_name: healthcare-fhir-postgres
-    profiles: ["healthcare"]
+    profiles:
+      - healthcare
 
     environment:
       POSTGRES_DB: fhir

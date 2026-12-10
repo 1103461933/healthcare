@@ -1,0 +1,33 @@
+Healthcare AI Platform — Phase 8.1.2
+
+Purpose:
+- Evaluate compound eligibility statements as a single AND-group.
+- Require every component to be verified before a compound criterion is marked met.
+- Preserve unknown/unsupported residual components for human review.
+- Preserve nested evidence, component status, and reasons.
+- Count parser supported/unsupported atomic leaves, including nested components.
+- Clarify evidence-coverage scoring semantics.
+
+Files changed:
+- app/trials/eligibility_parser.py
+- app/trials/matching.py
+- app/routers/real_trial_matching.py
+- tests/test_eligibility_parser.py
+- tests/test_trial_matching.py
+- docs/PHASE8.1.2-COMPOUND-CRITERIA.md
+
+Installation:
+1. Extract this ZIP into the project root.
+2. Run git apply --check PHASE8.1.2-INTEGRATION.patch
+3. If check passes, run git apply PHASE8.1.2-INTEGRATION.patch
+4. Run targeted tests and compileall before rebuilding API.
+
+Validation:
+- 25 targeted tests passed.
+- python -m compileall -q app tests passed.
+- Patch application was checked and executed against a reconstructed Phase 8.1.1 baseline.
+
+No changes to .env, credentials, Docker Compose, Terraform, GCP resources,
+database schema, database volumes, Qdrant data, or existing match records.
+No LLM generation calls are added. Results remain research support only;
+qualified human review is required.

@@ -1,0 +1,18 @@
+﻿PATIENT: E2E-TEST-001
+
+CLINICAL NOTE
+
+The patient has a documented diagnosis of Type 2 Diabetes Mellitus.
+
+Medication:
+Metformin 500 mg twice daily.
+
+Allergy:
+The patient reports a penicillin allergy.
+The clinical status of this allergy has not been documented.
+
+Laboratory results:
+HbA1c: 7.2%.
+
+Clinical assessment:
+The patient requires follow-up and medication review.

@@ -1,0 +1,10 @@
+Phase 8 patch files:
+- app/trials/clinicaltrials_client.py (new)
+- app/schemas/clinical_trials.py (new)
+- app/routers/clinical_trials.py (new)
+- tests/test_clinicaltrials_client.py (new)
+- docs/PHASE8-CLINICALTRIALS-INTEGRATION.md (new)
+- PHASE8-INTEGRATION.patch (additive changes to app/main.py and app/database.py)
+
+Apply PHASE8-INTEGRATION.patch from the repository root using: git apply PHASE8-INTEGRATION.patch
+No Dockerfile, Docker Compose, Terraform, .env, credentials, or volumes are changed.

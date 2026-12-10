@@ -1,0 +1,98 @@
+[
+  {
+    "trial_id": "SYN-DM-001",
+    "title": "Synthetic Study of Glycemic Monitoring in Adults with Type 2 Diabetes",
+    "phase": "Phase 3",
+    "status": "RECRUITING",
+    "condition": "Type 2 diabetes mellitus",
+    "summary": "Synthetic trial record for testing patient-to-trial matching. Not a real clinical study.",
+    "inclusion_criteria": [
+      {
+        "id": "INC-001",
+        "type": "diagnosis_present",
+        "value": "type 2 diabetes",
+        "description": "Documented diagnosis of type 2 diabetes"
+      },
+      {
+        "id": "INC-002",
+        "type": "lab_range",
+        "test": "hba1c",
+        "min": 6.5,
+        "max": 10.0,
+        "unit": "%",
+        "description": "Most recent HbA1c between 6.5% and 10.0%"
+      },
+      {
+        "id": "INC-003",
+        "type": "age_range",
+        "min": 18,
+        "max": 75,
+        "description": "Age between 18 and 75 years"
+      }
+    ],
+    "exclusion_criteria": [
+      {
+        "id": "EXC-001",
+        "type": "diagnosis_absent",
+        "value": "type 1 diabetes",
+        "description": "No explicit evidence of type 1 diabetes (must be verified)"
+      }
+    ]
+  },
+  {
+    "trial_id": "SYN-DM-002",
+    "title": "Synthetic Metformin Tolerability Observational Study",
+    "phase": "Observational",
+    "status": "RECRUITING",
+    "condition": "Type 2 diabetes mellitus; Metformin exposure",
+    "summary": "Synthetic observational study to validate medication and allergy evidence extraction.",
+    "inclusion_criteria": [
+      {
+        "id": "INC-101",
+        "type": "diagnosis_present",
+        "value": "type 2 diabetes",
+        "description": "Documented diagnosis of type 2 diabetes"
+      },
+      {
+        "id": "INC-102",
+        "type": "medication_present",
+        "value": "metformin",
+        "description": "Documented current or historical Metformin use"
+      }
+    ],
+    "exclusion_criteria": [
+      {
+        "id": "EXC-101",
+        "type": "allergy_absent",
+        "value": "metformin",
+        "description": "No explicit evidence of Metformin allergy (must be verified)"
+      }
+    ]
+  },
+  {
+    "trial_id": "SYN-CV-003",
+    "title": "Synthetic Cardiometabolic Risk Registry",
+    "phase": "Phase 2",
+    "status": "NOT_YET_RECRUITING",
+    "condition": "Cardiometabolic risk",
+    "summary": "Synthetic trial record for negative and unknown matching scenarios.",
+    "inclusion_criteria": [
+      {
+        "id": "INC-201",
+        "type": "diagnosis_present",
+        "value": "hypertension",
+        "description": "Documented hypertension"
+      },
+      {
+        "id": "INC-202",
+        "type": "lab_range",
+        "test": "ldl",
+        "min": 100,
+        "max": 190,
+        "unit": "mg/dL",
+        "description": "LDL between 100 and 190 mg/dL"
+      }
+    ],
+    "exclusion_criteria": []
+  }
+]

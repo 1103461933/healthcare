@@ -1,7 +1,7 @@
-import hmac
+﻿import hmac
 import logging
 
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from fastapi import (
     APIRouter,
@@ -12,6 +12,7 @@ from fastapi import (
     HTTPException,
     UploadFile,
 )
+from starlette.concurrency import run_in_threadpool
 
 from app.agents.conversational import ConversationalAgent
 from app.config import settings
@@ -27,11 +28,28 @@ from app.schemas.documents import (
 )
 from app.schemas.document_upload import ClinicalDocumentUploadResponse
 from app.services.clinical_retrieval import ClinicalDataRetriever
+from app.orchestrator.clinical_orchestrator import ClinicalOrchestrator
+
 from app.services.document_extractor import (
     DocumentExtractionError,
+    ExtractedDocument,
+    ScannedPDFError,
     MAX_DOCUMENT_BYTES,
+    MAX_EXTRACTED_CHARS,
+    MAX_PDF_PAGES,
     extract_document,
 )
+
+from app.services.document_ocr import (
+    DocumentOCRError,
+    extract_scanned_pdf,
+)
+
+from app.services.document_storage import (
+    DocumentStorageError,
+    store_original_document,
+)
+
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +176,7 @@ async def ingest_clinical_document(
     request: ClinicalDocumentIngestRequest,
     rag_agent=Depends(get_clinical_rag_agent),
 ):
-    """Index a synthetic narrative clinical document for patient-scoped RAG."""
+    """Index a clinical narrative document for patient-scoped RAG."""
 
     try:
         result = await rag_agent.ingest_document(
@@ -191,7 +209,7 @@ async def ingest_clinical_document(
 
 
 # --------------------------------------------------
-# CLINICAL DOCUMENT UPLOAD - TXT / PDF / DOCX
+# CLINICAL DOCUMENT UPLOAD - GCS + DOCUMENT AI + RAG
 # --------------------------------------------------
 
 @router.post(
@@ -219,32 +237,50 @@ async def upload_clinical_document(
         max_length=128,
     ),
     file: UploadFile = File(...),
+    llm=Depends(get_llm_provider),
+    fhir_client=Depends(get_fhir_client),
     rag_agent=Depends(get_clinical_rag_agent),
 ):
     """
-    Upload a synthetic clinical document.
+    Upload a clinical document and process it using:
 
-    Supported formats:
-    - TXT
-    - PDF with selectable text
-    - DOCX
+    1. TXT / DOCX / digital PDF text extraction.
+    2. Document AI OCR for scanned PDFs.
+    3. Google Cloud Storage for original document persistence.
+    4. Vertex AI embeddings and Qdrant indexing.
 
-    The extracted text is indexed in Qdrant through the Clinical RAG Agent.
-    Original files are not persisted in this phase.
+    Supported formats: TXT, PDF, DOCX.
     """
 
     try:
         filename = file.filename or ""
 
-        # Read at most the configured limit plus one byte.
-        # This prevents loading an oversized upload completely into memory.
+        # --------------------------------------------------
+        # 1. Read and validate upload size
+        # --------------------------------------------------
+
         content = await file.read(MAX_DOCUMENT_BYTES + 1)
 
-        # Extract text according to the file extension.
-        extracted = extract_document(
-            filename=filename,
-            content=content,
-        )
+        if len(content) > MAX_DOCUMENT_BYTES:
+            raise HTTPException(
+                status_code=422,
+                detail="The uploaded document exceeds the 10 MB limit.",
+            )
+
+        resolved_patient = patient_reference.strip()
+        resolved_document_type = document_type.strip()
+
+        if not resolved_patient:
+            raise HTTPException(
+                status_code=422,
+                detail="patient_reference must not be empty.",
+            )
+
+        if not resolved_document_type:
+            raise HTTPException(
+                status_code=422,
+                detail="document_type must not be empty.",
+            )
 
         resolved_title = (
             title or filename.rsplit(".", 1)[0]
@@ -258,23 +294,176 @@ async def upload_clinical_document(
 
         resolved_document_id = document_id or str(uuid4())
 
-        # Index the extracted text through the existing RAG agent.
-        result = await rag_agent.ingest_document(
-            patient_reference=patient_reference.strip(),
-            title=resolved_title,
-            document_type=document_type.strip(),
-            source=filename,
-            document_id=resolved_document_id,
-            content=extracted.text,
+        # --------------------------------------------------
+        # 2. Extract document text
+        # --------------------------------------------------
+
+        try:
+            extracted = extract_document(
+                filename=filename,
+                content=content,
+            )
+
+        except ScannedPDFError:
+            logger.info(
+                "Scanned PDF detected. Starting Document AI OCR."
+            )
+
+            # Document AI client is synchronous.
+            ocr_result = await run_in_threadpool(
+                extract_scanned_pdf,
+                content=content,
+            )
+
+            ocr_text = ocr_result["text"].strip()
+            ocr_page_count = ocr_result["page_count"]
+
+            if ocr_page_count > MAX_PDF_PAGES:
+                raise HTTPException(
+                    status_code=422,
+                    detail="PDFs cannot exceed 100 pages.",
+                )
+
+            if len(ocr_text) < 20:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Document AI extracted too little text.",
+                )
+
+            if len(ocr_text) > MAX_EXTRACTED_CHARS:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Extracted text exceeds the "
+                        "200,000-character processing limit."
+                    ),
+                )
+
+            extracted = ExtractedDocument(
+                text=ocr_text,
+                file_type="pdf",
+                page_count=ocr_page_count,
+                extraction_method="document-ai-ocr",
+            )
+
+            logger.info(
+                "Document AI OCR completed: %s pages, %s characters.",
+                ocr_page_count,
+                len(ocr_text),
+            )
+
+        # --------------------------------------------------
+        # 3. Store original document in Google Cloud Storage
+        # --------------------------------------------------
+
+        content_types = {
+            "pdf": "application/pdf",
+            "txt": "text/plain; charset=utf-8",
+            "docx": (
+                "application/vnd.openxmlformats-officedocument."
+                "wordprocessingml.document"
+            ),
+        }
+
+        content_type = content_types.get(
+            extracted.file_type,
+            "application/octet-stream",
         )
 
+        storage_result = await run_in_threadpool(
+            store_original_document,
+            patient_reference=resolved_patient,
+            document_id=resolved_document_id,
+            filename=filename,
+            content=content,
+            content_type=content_type,
+            document_type=resolved_document_type,
+        )
+
+        logger.info(
+            "Original document stored in GCS: %s",
+            storage_result["storage_uri"],
+        )
+
+        # --------------------------------------------------
+        # 5. Execute the unified Clinical AI workflow
+        # --------------------------------------------------
+
+        # The same patient/document pair always maps to the same workflow ID.
+        # GCS's generation precondition and Qdrant's deterministic point IDs
+        # make retries safe for the original object and indexed chunks.
+        workflow_id = uuid5(
+            NAMESPACE_URL,
+            f"healthcare-ai-workflow:{resolved_patient}:{resolved_document_id}",
+        )
+
+        document_metadata = {
+            "storage_uri": storage_result["storage_uri"],
+            "storage_object": storage_result["storage_object"],
+            "sha256": storage_result["sha256"],
+            "file_type": extracted.file_type,
+            "extraction_method": extracted.extraction_method,
+            "original_filename": filename,
+        }
+
+        orchestrator = ClinicalOrchestrator(
+            llm=llm,
+            fhir_client=fhir_client,
+            rag_agent=rag_agent,
+        )
+
+        workflow = await orchestrator.execute(
+            patient_reference=resolved_patient,
+            clinical_text=extracted.text,
+            document_title=resolved_title,
+            document_type=resolved_document_type,
+            workflow_id=workflow_id,
+            document_id=resolved_document_id,
+            source=filename,
+            document_metadata=document_metadata,
+        )
+
+        workflow_result = workflow.result or {}
+        rag_result = workflow_result.get("rag") or {}
+
+        logger.info(
+            "Unified document workflow finished. workflow_id=%s "
+            "status=%s stages=%s",
+            workflow.workflow_id,
+            workflow.status,
+            workflow.stages,
+        )
+
+        # --------------------------------------------------
+        # 6. Return upload response
+        # --------------------------------------------------
+
         return ClinicalDocumentUploadResponse(
-            **result,
+            document_id=resolved_document_id,
+            patient_reference=resolved_patient,
             filename=filename,
             file_type=extracted.file_type,
             page_count=extracted.page_count,
             extraction_method=extracted.extraction_method,
             extracted_characters=len(extracted.text),
+            chunks_indexed=rag_result.get("chunks_indexed", 0),
+            collection=rag_result.get(
+                "collection",
+                settings.qdrant_collection,
+            ),
+            storage_uri=storage_result["storage_uri"],
+            sha256=storage_result["sha256"],
+            workflow_id=workflow.workflow_id,
+            workflow_status=workflow.status,
+            workflow_stages=workflow.stages,
+            workflow_errors=workflow.errors,
+            fhir_resources_synchronized=workflow_result.get(
+                "fhir_resources_synchronized"
+            ),
+            abstraction_id=workflow_result.get("abstraction_id"),
+            fhir_sync_warnings=workflow_result.get(
+                "fhir_sync_warnings", []
+            ),
         )
 
     except DocumentExtractionError as exc:
@@ -282,6 +471,22 @@ async def upload_clinical_document(
             status_code=422,
             detail=str(exc),
         ) from exc
+
+    except DocumentOCRError:
+        logger.exception("Document AI OCR failed")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Document OCR is temporarily unavailable.",
+        ) from None
+
+    except DocumentStorageError:
+        logger.exception("Google Cloud Storage upload failed")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Original document storage is temporarily unavailable.",
+        ) from None
 
     except ValueError as exc:
         raise HTTPException(

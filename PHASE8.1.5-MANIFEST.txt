@@ -1,0 +1,9 @@
+Phase 8.1.5 files
+- app/trials/eligibility_parser.py (replacement; parser version 8.1.5)
+- tests/test_phase815_diabetes_exclusion.py (3 regression tests)
+- docs/PHASE8.1.5-DIABETES-EXCLUSION-LOGIC.md
+- INSTALL-PHASE8.1.5.txt
+
+Inherited unchanged from Phase 8.1.4 matching implementation:
+- app/trials/matching.py
+- tests/test_phase814_compound_logic.py

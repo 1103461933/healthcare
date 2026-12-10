@@ -1,0 +1,373 @@
+diff --git a/app/routers/real_trial_matching.py b/app/routers/real_trial_matching.py
+index 4854c92..6f9aedc 100644
+--- a/app/routers/real_trial_matching.py
++++ b/app/routers/real_trial_matching.py
+@@ -17,6 +17,27 @@ from app.trials.eligibility_parser import parse_eligibility_criteria
+ from app.trials.matching import ClinicalTrialMatchingAgent
+ 
+ logger = logging.getLogger(__name__)
++
++
++def _count_parser_leaves(criteria: list[dict]) -> tuple[int, int]:
++    """Count supported and unsupported atomic leaves, including compound children."""
++    supported = 0
++    unsupported = 0
++    for criterion in criteria:
++        kind = criterion.get("type")
++        if kind == "all_of":
++            child_supported, child_unsupported = _count_parser_leaves(
++                criterion.get("components", [])
++            )
++            supported += child_supported
++            unsupported += child_unsupported
++        elif kind == "unsupported":
++            unsupported += 1
++        else:
++            supported += 1
++    return supported, unsupported
++
++
+ router = APIRouter(
+     prefix="/api/v1/clinical/trial-matches",
+     tags=["clinical-trial-matching"],
+@@ -119,11 +140,12 @@ async def match_patient_to_real_trial(
+             "eligibility_parser_version": parsed["parser_version"],
+             "unsupported_criteria": parsed["unsupported_criteria"],
+             "original_eligibility_criteria": eligibility.get("eligibilityCriteria"),
+-            "supported_criteria_count": sum(
+-                item.get("type") != "unsupported"
+-                for item in parsed["inclusion_criteria"] + parsed["exclusion_criteria"]
+-            ),
+-            "unsupported_criteria_count": len(parsed["unsupported_criteria"]),
++            "supported_criteria_count": _count_parser_leaves(
++                parsed["inclusion_criteria"] + parsed["exclusion_criteria"]
++            )[0],
++            "unsupported_criteria_count": _count_parser_leaves(
++                parsed["inclusion_criteria"] + parsed["exclusion_criteria"]
++            )[1],
+             "human_review_required": True,
+             "disclaimer": (
+                 "Research support only. This is not a clinical eligibility determination or medical advice. "
+diff --git a/app/trials/eligibility_parser.py b/app/trials/eligibility_parser.py
+index f08825d..a0488e3 100644
+--- a/app/trials/eligibility_parser.py
++++ b/app/trials/eligibility_parser.py
+@@ -64,7 +64,7 @@ def parse_eligibility_criteria(raw_text: str | None) -> dict[str, Any]:
+             "inclusion_criteria": [placeholder],
+             "exclusion_criteria": [],
+             "unsupported_criteria": [placeholder],
+-            "parser_version": "8.1.1",
++            "parser_version": "8.1.2",
+         }
+ 
+     active_section: str | None = None
+@@ -208,18 +208,37 @@ def parse_eligibility_criteria(raw_text: str | None) -> dict[str, Any]:
+             or bool(UNSUPPORTED_SIGNALS.search(residual))
+             or bool(re.search(r"\b(?:except|unless|in the opinion of)\b", residual, re.I))
+         )
++        unsupported_item = None
+         if needs_human_review:
+             counters["unsupported"] += 1
+             description = residual or line
+-            item = _criterion(
++            unsupported_item = _criterion(
+                 f"UNSUPPORTED-{counters['unsupported']:03d}", description,
+                 "unsupported", section=active_section,
+                 source_description=line,
+                 reason="Unparsed eligibility requirement retained for human review; it is not assumed satisfied.",
+             )
+-            unsupported.append(item)
+-            target.append(item)
+-        target.extend(parsed)
++            unsupported.append(unsupported_item)
++
++        # A sentence that yields multiple supported atoms and/or an unsupported
++        # residual is one compound protocol criterion. Evaluate it with AND
++        # semantics so a partially matched sentence cannot be marked satisfied.
++        components = list(parsed)
++        if unsupported_item is not None:
++            components.append(unsupported_item)
++        if len(components) > 1:
++            target.append(_criterion(
++                f"{active_section[:3].upper()}-{len(target)+1:03d}",
++                line,
++                "all_of",
++                operator="AND",
++                components=components,
++                reason="All components of this compound criterion must be verified.",
++            ))
++        elif unsupported_item is not None:
++            target.append(unsupported_item)
++        elif parsed:
++            target.extend(parsed)
+ 
+     if not inclusion and not exclusion:
+         item = _criterion(
+@@ -234,6 +253,8 @@ def parse_eligibility_criteria(raw_text: str | None) -> dict[str, Any]:
+         kind = item.get("type")
+         if kind == "unsupported":
+             return (kind, re.sub(r"\s+", " ", str(item.get("description", "")).casefold()).strip())
++        if kind == "all_of":
++            return (kind, *(criterion_key(component) for component in item.get("components", [])))
+         fields = ("value", "test", "unit", "min", "max")
+         return (kind, *(str(item.get(field, "")).casefold().strip() for field in fields))
+ 
+@@ -251,19 +272,28 @@ def parse_eligibility_criteria(raw_text: str | None) -> dict[str, Any]:
+             if item.get("type") != "unsupported":
+                 supported_index += 1
+                 item["id"] = f"{prefix}-{supported_index:03d}"
++                for component_index, component in enumerate(item.get("components", []), 1):
++                    component["id"] = f"{item['id']}.{component_index}"
+         return unique
+ 
+     inclusion = dedupe_section(inclusion, "INC")
+     exclusion = dedupe_section(exclusion, "EXC")
+     unsupported = []
+-    for item in inclusion + exclusion:
++
++    def collect_unsupported(item: dict) -> None:
+         if item.get("type") == "unsupported":
+             item["id"] = f"UNSUPPORTED-{len(unsupported) + 1:03d}"
+             unsupported.append(item)
++            return
++        for component in item.get("components", []):
++            collect_unsupported(component)
++
++    for item in inclusion + exclusion:
++        collect_unsupported(item)
+ 
+     return {
+         "inclusion_criteria": inclusion,
+         "exclusion_criteria": exclusion,
+         "unsupported_criteria": unsupported,
+-        "parser_version": "8.1.1",
++        "parser_version": "8.1.2",
+     }
+diff --git a/app/trials/matching.py b/app/trials/matching.py
+index acd29aa..f1365aa 100644
+--- a/app/trials/matching.py
++++ b/app/trials/matching.py
+@@ -188,7 +188,35 @@ def _evaluate_criterion(criterion: dict, facts: dict, age: int | None, rag_conte
+     context = rag_context or []
+     result = {"criterion_id": criterion.get("id"), "description": criterion.get("description", ""), "type": kind}
+ 
+-    if kind == "diagnosis_present":
++    if kind == "all_of":
++        components = [
++            _evaluate_criterion(component, facts, age, context)
++            for component in criterion.get("components", [])
++        ]
++        statuses = [component.get("status", "unknown") for component in components]
++        if statuses and all(status == "met" for status in statuses):
++            status = "met"
++        elif any(status == "not_met" for status in statuses):
++            status = "not_met"
++        else:
++            status = "unknown"
++        unknown_components = [
++            component.get("description", "")
++            for component in components
++            if component.get("status") == "unknown"
++        ]
++        result.update(
++            status=status,
++            components=components,
++            evidence=[evidence for component in components for evidence in component.get("evidence", [])],
++        )
++        if unknown_components:
++            result["reason"] = "Unverified required components: " + "; ".join(unknown_components)
++        elif status == "not_met":
++            result["reason"] = "At least one required component was not met."
++        else:
++            result["reason"] = "All required components were verified."
++    elif kind == "diagnosis_present":
+         evidence = [x for x in facts["diagnoses"] if value in x]
+         negative = _explicit_negative_evidence(value, context, "diagnosis")
+         if evidence:
+@@ -272,6 +300,9 @@ def _criterion_fingerprint(criterion: dict) -> tuple:
+     if kind == "unsupported":
+         description = _normalize(criterion.get("description"))
+         return (kind, description)
++    if kind == "all_of":
++        children = tuple(_criterion_fingerprint(item) for item in criterion.get("components", []))
++        return (kind, *children)
+     fields = ("value", "test", "unit", "min", "max")
+     return (kind, *(str(criterion.get(field, "")).casefold().strip() for field in fields))
+ 
+@@ -359,10 +390,12 @@ class ClinicalTrialMatchingAgent:
+                 "assessment": assessment,
+                 "matching_score": score,
+                 "score_explanation": (
+-                    f"Evidence coverage = {numerator}/{denominator} unique criteria "
+-                    f"({score}%). Numerator counts satisfied inclusion criteria and explicitly "
++                    f"Evidence coverage = {numerator}/{denominator} unique top-level protocol criteria "
++                    f"({score}%). A compound criterion counts as satisfied only when every required "
++                    "component is verified. Numerator counts satisfied inclusion criteria and explicitly "
+                     "cleared exclusion criteria; unknown criteria are not counted as satisfied. "
+-                    "This is evidence coverage, not a probability of eligibility."
++                    "Component-level evidence remains visible for review. This is evidence coverage, "
++                    "not a probability of eligibility."
+                 ),
+                 "criteria_summary": {
+                     "inclusion_total": len(inclusion),
+diff --git a/docs/PHASE8.1.2-COMPOUND-CRITERIA.md b/docs/PHASE8.1.2-COMPOUND-CRITERIA.md
+new file mode 100644
+index 0000000..38eb7b0
+--- /dev/null
++++ b/docs/PHASE8.1.2-COMPOUND-CRITERIA.md
+@@ -0,0 +1,43 @@
++# Phase 8.1.2 — Compound Eligibility Criteria
++
++## Purpose
++
++Phase 8.1.2 prevents a compound ClinicalTrials.gov eligibility sentence from being marked satisfied when only one of its extracted facts is present. The parser groups extracted atoms and any unparsed residual from the same source sentence into one `all_of` criterion. The matcher evaluates the group conservatively:
++
++- `met` only when every component is `met`;
++- `not_met` when at least one required component is `not_met`;
++- `unknown` otherwise, including when any component remains unsupported.
++
++Nested component evaluations retain their IDs, evidence, and reasons. Unsupported components remain available through `unsupported_criteria` for human review. The matching score counts unique top-level protocol criteria and only counts a compound criterion as satisfied when all its components are verified. Parser supported/unsupported counts report atomic leaf criteria, including nested components.
++
++## Safety and scope
++
++- Deterministic parsing only; no LLM calls were added.
++- No patient data is sent to ClinicalTrials.gov.
++- No database schema, Terraform, GCP resource, Docker Compose, secret, or volume changes.
++- No Qdrant documents or stored match runs are deleted.
++- Results remain research support only and require qualified human review.
++
++## Validation
++
++```powershell
++python -m pytest -q tests/test_eligibility_parser.py tests/test_real_trial_matching_schema.py tests/test_trial_matching.py tests/test_clinicaltrials_client.py
++python -m compileall -q app tests
++```
++
++Expected targeted test result: `25 passed`.
++
++## Deployment
++
++```powershell
++git apply --check PHASE8.1.2-INTEGRATION.patch
++git apply PHASE8.1.2-INTEGRATION.patch
++python -m pytest -q tests/test_eligibility_parser.py tests/test_real_trial_matching_schema.py tests/test_trial_matching.py tests/test_clinicaltrials_client.py
++python -m compileall -q app tests
++docker compose --profile ai --profile healthcare build api
++docker compose --profile ai --profile healthcare up -d --force-recreate api
++Invoke-RestMethod http://localhost:8080/health
++Invoke-RestMethod http://localhost:8080/ready
++```
++
++Re-run the real-study endpoint with synthetic patient `PAT-SYN-005` and `NCT07868939` to compare with Phase 8.1.1. Do not treat an evidence-coverage score as a probability of eligibility.
+diff --git a/tests/test_eligibility_parser.py b/tests/test_eligibility_parser.py
+index 7e14555..7d31fa8 100644
+--- a/tests/test_eligibility_parser.py
++++ b/tests/test_eligibility_parser.py
+@@ -15,11 +15,12 @@ def test_parser_extracts_common_inclusion_and_exclusion_criteria():
+     inclusion_types = [item["type"] for item in parsed["inclusion_criteria"]]
+     exclusion_types = [item["type"] for item in parsed["exclusion_criteria"]]
+ 
+-    assert "age_min" in inclusion_types
+-    assert "diagnosis_present" in inclusion_types
+-    assert "lab_range" in inclusion_types
+-    assert "unsupported" in inclusion_types  # consent/stable therapy remains for human review
+-    lab = next(item for item in parsed["inclusion_criteria"] if item["type"] == "lab_range")
++    assert inclusion_types == ["all_of", "all_of"]
++    first_components = parsed["inclusion_criteria"][0]["components"]
++    assert {item["type"] for item in first_components} == {"age_min", "unsupported"}
++    second_components = parsed["inclusion_criteria"][1]["components"]
++    assert {item["type"] for item in second_components} == {"diagnosis_present", "lab_range", "unsupported"}
++    lab = next(item for item in second_components if item["type"] == "lab_range")
+     assert (lab["min"], lab["max"], lab["unit"]) == (7.0, 11.0, "%")
+     assert "diagnosis_present" in exclusion_types
+     assert "age_lt" in exclusion_types
+@@ -46,8 +47,10 @@ def test_parser_does_not_misread_type_two_exception_as_exclusion():
+     parsed = parse_eligibility_criteria(
+         "Exclusion Criteria:\nHave Type 1 Diabetes Mellitus or any other types of diabetes except Type 2 Diabetes Mellitus."
+     )
+-    diagnoses = [item.get("value") for item in parsed["exclusion_criteria"] if item["type"] == "diagnosis_present"]
++    composite = parsed["exclusion_criteria"][0]
++    diagnoses = [item.get("value") for item in composite.get("components", []) if item["type"] == "diagnosis_present"]
+     assert diagnoses == ["type 1 diabetes mellitus"]
++    assert composite["type"] == "all_of"
+ 
+ 
+ def test_parser_811_deduplicates_subtype_diagnosis_and_keeps_only_unparsed_residual():
+@@ -58,19 +61,22 @@ def test_parser_811_deduplicates_subtype_diagnosis_and_keeps_only_unparsed_resid
+     1. Have Type 1 Diabetes Mellitus.
+     """
+     parsed = parse_eligibility_criteria(raw)
+-    assert parsed["parser_version"] == "8.1.1"
++    assert parsed["parser_version"] == "8.1.2"
+ 
+     inclusion = parsed["inclusion_criteria"]
+-    diagnoses = [x for x in inclusion if x["type"] == "diagnosis_present"]
+-    labs = [x for x in inclusion if x["type"] == "lab_range"]
+-    unsupported = [x for x in inclusion if x["type"] == "unsupported"]
+-
++    age_components = inclusion[0]["components"]
++    compound_components = inclusion[1]["components"]
++    diagnoses = [x for x in compound_components if x["type"] == "diagnosis_present"]
++    labs = [x for x in compound_components if x["type"] == "lab_range"]
++    unsupported = [x for x in parsed["unsupported_criteria"]]
++
++    assert inclusion[0]["type"] == "all_of"
++    assert inclusion[1]["type"] == "all_of"
+     assert len(diagnoses) == 1
+     assert diagnoses[0]["value"] == "type 2 diabetes mellitus"
+     assert len(labs) == 1
+     assert len(unsupported) == 2  # consent + stable therapy/medication exceptions
+-    assert all(x["description"] != x.get("source_description") for x in unsupported)
+-    assert len(parsed["unsupported_criteria"]) == len(unsupported) + 0
++    assert len({x["id"] for x in unsupported}) == len(unsupported)
+ 
+ 
+ def test_parser_deduplicates_repeated_supported_criteria_across_lines():
+@@ -102,3 +108,16 @@ def test_parser_uses_globally_unique_unsupported_ids_across_sections():
+     )
+     ids = [x["id"] for x in parsed["unsupported_criteria"]]
+     assert len(ids) == len(set(ids))
++
++
++def test_parser_groups_compound_hba1c_and_stable_therapy_into_one_all_of_criterion():
++    parsed = parse_eligibility_criteria(
++        "Inclusion Criteria:\n"
++        "Have Type 2 Diabetes Mellitus with HbA1c >= 7% to <= 11%, "
++        "on stable therapy for the last 3 months."
++    )
++    criterion = parsed["inclusion_criteria"][0]
++    assert criterion["type"] == "all_of"
++    component_types = {item["type"] for item in criterion["components"]}
++    assert component_types == {"diagnosis_present", "lab_range", "unsupported"}
++    assert parsed["parser_version"] == "8.1.2"
+diff --git a/tests/test_trial_matching.py b/tests/test_trial_matching.py
+index 2e00962..0605307 100644
+--- a/tests/test_trial_matching.py
++++ b/tests/test_trial_matching.py
+@@ -191,3 +191,26 @@ async def test_matching_score_uses_unique_semantic_criteria_and_exposes_breakdow
+     assert match["criteria_summary"]["evidence_coverage_numerator"] == 2
+     assert match["criteria_summary"]["evidence_coverage_denominator"] == 2
+     assert match["matching_score"] == 100
++
++
++def test_compound_criterion_remains_unknown_when_only_hba1c_and_diagnosis_are_known():
++    facts = {
++        "diagnoses": ["type 2 diabetes mellitus"],
++        "medications": ["metformin 500 mg twice daily"],
++        "allergies": [],
++        "labs": [{"name": "hba1c", "value": 7.2, "unit": "%", "source": "clinical_document_rag"}],
++    }
++    criterion = {
++        "id": "INC-COMPOUND",
++        "type": "all_of",
++        "description": "T2D, HbA1c 7-11%, stable therapy for 3 months",
++        "components": [
++            {"id": "INC-COMPOUND.1", "type": "diagnosis_present", "value": "type 2 diabetes mellitus", "description": "T2D"},
++            {"id": "INC-COMPOUND.2", "type": "lab_range", "test": "hba1c", "min": 7, "max": 11, "unit": "%", "description": "HbA1c 7-11%"},
++            {"id": "INC-COMPOUND.3", "type": "unsupported", "description": "stable therapy for the last 3 months"},
++        ],
++    }
++    result = _evaluate_criterion(criterion, facts, 46, [])
++    assert result["status"] == "unknown"
++    assert [component["status"] for component in result["components"]] == ["met", "met", "unknown"]
++    assert "stable therapy" in result["reason"]

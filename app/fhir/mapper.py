@@ -1,5 +1,4 @@
-﻿
-from typing import Any
+﻿from typing import Any
 
 
 def map_diagnosis(
@@ -8,12 +7,18 @@ def map_diagnosis(
 ) -> dict:
     resource = {
         "resourceType": "Condition",
-        "subject": {"reference": f"Patient/{patient_id}"},
-        "code": {"text": diagnosis["name"]},
+        "subject": {
+            "reference": f"Patient/{patient_id}"
+        },
+        "code": {
+            "text": diagnosis["name"]
+        },
     }
 
     if diagnosis.get("evidence"):
-        resource["note"] = [{"text": diagnosis["evidence"]}]
+        resource["note"] = [
+            {"text": diagnosis["evidence"]}
+        ]
 
     return resource
 
@@ -25,7 +30,9 @@ def map_medication(
     resource = {
         "resourceType": "MedicationStatement",
         "status": "unknown",
-        "subject": {"reference": f"Patient/{patient_id}"},
+        "subject": {
+            "reference": f"Patient/{patient_id}"
+        },
         "medicationCodeableConcept": {
             "text": medication["name"]
         },
@@ -35,15 +42,20 @@ def map_medication(
         medication.get("dosage"),
         medication.get("frequency"),
     ]
+
     dosage_text = ", ".join(
         part for part in dosage_parts if part
     )
 
     if dosage_text:
-        resource["dosage"] = [{"text": dosage_text}]
+        resource["dosage"] = [
+            {"text": dosage_text}
+        ]
 
     if medication.get("evidence"):
-        resource["note"] = [{"text": medication["evidence"]}]
+        resource["note"] = [
+            {"text": medication["evidence"]}
+        ]
 
     return resource
 
@@ -54,7 +66,11 @@ def map_allergy(
 ) -> dict:
     clinical_status = allergy.get("clinical_status")
 
-    allowed_statuses = {"active", "inactive", "resolved"}
+    allowed_statuses = {
+        "active",
+        "inactive",
+        "resolved",
+    }
 
     if clinical_status not in allowed_statuses:
         raise ValueError(
@@ -142,11 +158,12 @@ def map_laboratory_result(
     return resource
 
 
-def map_clinical_abstraction(
+def map_clinical_abstraction_with_warnings(
     abstraction: dict[str, Any],
     patient_id: str,
-) -> list[dict]:
-    resources = []
+) -> tuple[list[dict], list[str]]:
+    resources: list[dict] = []
+    warnings: list[str] = []
 
     for diagnosis in abstraction.get("diagnoses", []):
         resources.append(
@@ -159,6 +176,26 @@ def map_clinical_abstraction(
         )
 
     for allergy in abstraction.get("allergies", []):
+        clinical_status = allergy.get("clinical_status")
+
+        if clinical_status not in {
+            "active",
+            "inactive",
+            "resolved",
+        }:
+            substance = allergy.get(
+                "substance",
+                "Unknown substance",
+            )
+
+            warnings.append(
+                f"Allergy '{substance}' was not synchronized "
+                "to FHIR because its clinical status was not "
+                "explicitly documented as active, inactive, "
+                "or resolved. Human review is required."
+            )
+            continue
+
         resources.append(
             map_allergy(allergy, patient_id)
         )
@@ -172,5 +209,17 @@ def map_clinical_abstraction(
                 patient_id,
             )
         )
+
+    return resources, warnings
+
+
+def map_clinical_abstraction(
+    abstraction: dict[str, Any],
+    patient_id: str,
+) -> list[dict]:
+    resources, _ = map_clinical_abstraction_with_warnings(
+        abstraction,
+        patient_id,
+    )
 
     return resources

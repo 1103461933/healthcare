@@ -1,0 +1,826 @@
+diff --git a/app/main.py b/app/main.py
+index 2fd9218..d5c55e4 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -70,3 +70,6 @@ app.include_router(trial_matching_router)
+ from app.routers.clinical_trials import router as clinical_trials_router
+ app.include_router(clinical_trials_router)
+ 
++
++from app.routers.real_trial_matching import router as real_trial_matching_router
++app.include_router(real_trial_matching_router)
+diff --git a/app/routers/real_trial_matching.py b/app/routers/real_trial_matching.py
+new file mode 100644
+index 0000000..4854c92
+--- /dev/null
++++ b/app/routers/real_trial_matching.py
+@@ -0,0 +1,158 @@
++import logging
++import re
++from uuid import uuid4
++
++from fastapi import APIRouter, Depends, HTTPException
++
++from app.agents.clinical_rag import ClinicalRAGAgent
++from app.database import cache_clinical_trial_records, save_trial_match_run
++from app.dependencies import get_fhir_client
++from app.routers.chat import verify_chat_api_key
++from app.schemas.real_trial_matching import (
++    RealClinicalTrialMatchRequest,
++    RealClinicalTrialMatchResponse,
++)
++from app.trials.clinicaltrials_client import ClinicalTrialsAPIError, ClinicalTrialsClient
++from app.trials.eligibility_parser import parse_eligibility_criteria
++from app.trials.matching import ClinicalTrialMatchingAgent
++
++logger = logging.getLogger(__name__)
++router = APIRouter(
++    prefix="/api/v1/clinical/trial-matches",
++    tags=["clinical-trial-matching"],
++    dependencies=[Depends(verify_chat_api_key)],
++)
++
++
++@router.post("/real", response_model=RealClinicalTrialMatchResponse)
++async def match_patient_to_real_trial(
++    request: RealClinicalTrialMatchRequest,
++    fhir_client=Depends(get_fhir_client),
++):
++    """Match one patient against one real ClinicalTrials.gov study (research support only)."""
++    client = ClinicalTrialsClient()
++    try:
++        # Fetch the full current study record. Search responses may be field-limited.
++        study = await client.get_study(request.nct_id)
++        await cache_clinical_trial_records([study])
++    except ValueError as exc:
++        raise HTTPException(status_code=422, detail=str(exc)) from exc
++    except ClinicalTrialsAPIError as exc:
++        status_code = 404 if "HTTP 404" in str(exc) else 503
++        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
++
++    protocol = study.get("protocolSection") or {}
++    identification = protocol.get("identificationModule") or {}
++    status_module = protocol.get("statusModule") or {}
++    description = protocol.get("descriptionModule") or {}
++    conditions_module = protocol.get("conditionsModule") or {}
++    design = protocol.get("designModule") or {}
++    eligibility = protocol.get("eligibilityModule") or {}
++    sponsor_module = protocol.get("sponsorCollaboratorsModule") or {}
++    lead_sponsor = sponsor_module.get("leadSponsor") or {}
++    locations_module = protocol.get("contactsLocationsModule") or {}
++    locations = locations_module.get("locations") or []
++    nct_id = identification.get("nctId", request.nct_id)
++
++    parsed = parse_eligibility_criteria(eligibility.get("eligibilityCriteria"))
++    phase_values = design.get("phases") or []
++
++    # The registry also supplies structured age limits. Use each structured
++    # bound only when the text parser did not already extract that bound.
++    parsed_age_types = {
++        item.get("type") for item in parsed["inclusion_criteria"]
++    }
++    has_age_range = "age_range" in parsed_age_types
++    min_age_match = re.search(r"(\d+)\s*Years?", str(eligibility.get("minimumAge") or ""), re.I)
++    max_age_match = re.search(r"(\d+)\s*Years?", str(eligibility.get("maximumAge") or ""), re.I)
++    if min_age_match and not (has_age_range or "age_min" in parsed_age_types):
++        parsed["inclusion_criteria"].append({
++            "id": "INC-STRUCT-AGE-MIN", "type": "age_min",
++            "min": int(min_age_match.group(1)),
++            "description": "Structured registry minimum age",
++        })
++    if max_age_match and not (has_age_range or "age_max" in parsed_age_types):
++        parsed["inclusion_criteria"].append({
++            "id": "INC-STRUCT-AGE-MAX", "type": "age_max",
++            "max": int(max_age_match.group(1)),
++            "description": "Structured registry maximum age",
++        })
++
++    trial = {
++        "trial_id": nct_id,
++        "title": identification.get("briefTitle") or identification.get("officialTitle") or nct_id,
++        "phase": ", ".join(phase_values) if phase_values else design.get("studyType"),
++        "status": status_module.get("overallStatus"),
++        "condition": "; ".join(conditions_module.get("conditions") or []),
++        "summary": description.get("briefSummary"),
++        "source_url": f"https://clinicaltrials.gov/study/{nct_id}",
++        "study_metadata": {
++            "study_type": design.get("studyType"),
++            "lead_sponsor": lead_sponsor.get("name"),
++            "minimum_age": eligibility.get("minimumAge"),
++            "maximum_age": eligibility.get("maximumAge"),
++            "sex": eligibility.get("sex"),
++            "healthy_volunteers": eligibility.get("healthyVolunteers"),
++            "last_update_date": (status_module.get("lastUpdatePostDateStruct") or {}).get("date"),
++            "locations": locations,
++        },
++        "inclusion_criteria": parsed["inclusion_criteria"],
++        "exclusion_criteria": parsed["exclusion_criteria"],
++    }
++
++    rag_agent = ClinicalRAGAgent()
++    try:
++        agent = ClinicalTrialMatchingAgent(
++            fhir_client=fhir_client,
++            rag_agent=rag_agent,
++        )
++        result = await agent.match(
++            request.patient_reference,
++            top_k=1,
++            catalog=[trial],
++            catalog_type="clinicaltrials.gov",
++        )
++        result.update({
++            "nct_id": nct_id,
++            "trial_source": "ClinicalTrials.gov API v2",
++            "trial_source_url": trial["source_url"],
++            "eligibility_parser_version": parsed["parser_version"],
++            "unsupported_criteria": parsed["unsupported_criteria"],
++            "original_eligibility_criteria": eligibility.get("eligibilityCriteria"),
++            "supported_criteria_count": sum(
++                item.get("type") != "unsupported"
++                for item in parsed["inclusion_criteria"] + parsed["exclusion_criteria"]
++            ),
++            "unsupported_criteria_count": len(parsed["unsupported_criteria"]),
++            "human_review_required": True,
++            "disclaimer": (
++                "Research support only. This is not a clinical eligibility determination or medical advice. "
++                "Only explicitly supported criteria were evaluated; unsupported criteria remain unknown. "
++                "A qualified research team must verify the original registry record and all patient evidence."
++            ),
++        })
++        run_id = uuid4()
++        await save_trial_match_run(
++            match_run_id=run_id,
++            patient_reference=request.patient_reference,
++            result=result,
++        )
++        return RealClinicalTrialMatchResponse(
++            match_run_id=run_id,
++            patient_reference=request.patient_reference,
++            nct_id=nct_id,
++            status="completed",
++            result=result,
++        )
++    except LookupError as exc:
++        raise HTTPException(status_code=404, detail=str(exc)) from exc
++    except ValueError as exc:
++        raise HTTPException(status_code=422, detail=str(exc)) from exc
++    except Exception:
++        logger.exception("Real clinical trial matching failed.")
++        raise HTTPException(
++            status_code=503,
++            detail="Real clinical trial matching is temporarily unavailable.",
++        ) from None
++    finally:
++        await rag_agent.close()
+diff --git a/app/schemas/real_trial_matching.py b/app/schemas/real_trial_matching.py
+new file mode 100644
+index 0000000..7ef8745
+--- /dev/null
++++ b/app/schemas/real_trial_matching.py
+@@ -0,0 +1,28 @@
++from uuid import UUID
++from pydantic import BaseModel, Field, field_validator
++
++
++class RealClinicalTrialMatchRequest(BaseModel):
++    patient_reference: str = Field(min_length=1, max_length=128)
++    nct_id: str = Field(min_length=11, max_length=11, pattern=r"(?i)^NCT\d{8}$")
++
++    @field_validator("patient_reference")
++    @classmethod
++    def clean_patient_reference(cls, value: str) -> str:
++        value = value.strip()
++        if not value:
++            raise ValueError("patient_reference cannot be blank.")
++        return value
++
++    @field_validator("nct_id")
++    @classmethod
++    def normalize_nct_id(cls, value: str) -> str:
++        return value.strip().upper()
++
++
++class RealClinicalTrialMatchResponse(BaseModel):
++    match_run_id: UUID
++    patient_reference: str
++    nct_id: str
++    status: str
++    result: dict
+diff --git a/app/trials/eligibility_parser.py b/app/trials/eligibility_parser.py
+new file mode 100644
+index 0000000..70209ba
+--- /dev/null
++++ b/app/trials/eligibility_parser.py
+@@ -0,0 +1,222 @@
++"""Conservative, deterministic parser for common ClinicalTrials.gov eligibility text.
++
++Only a small allowlist is normalized into executable criteria. Every unsupported
++line is retained as an unknown criterion so the matcher cannot silently treat
++an incomplete parse as a complete eligibility assessment.
++"""
++from __future__ import annotations
++
++import re
++from typing import Any
++
++
++DIAGNOSES = (
++    (r"type\s*(?:2|ii)\s+diabetes(?:\s+mellitus)?", "type 2 diabetes mellitus"),
++    (r"type\s*(?:1|i)\s+diabetes(?:\s+mellitus)?", "type 1 diabetes mellitus"),
++    (r"diabetes\s+mellitus", "diabetes mellitus"),
++    (r"hypertension", "hypertension"),
++    (r"obesity", "obesity"),
++    (r"diabetic peripheral neuropathy", "diabetic peripheral neuropathy"),
++    (r"dyslipidemia", "dyslipidemia"),
++    (r"chronic kidney disease", "chronic kidney disease"),
++)
++MEDICATIONS = (
++    "metformin", "insulin", "semaglutide", "liraglutide", "empagliflozin",
++    "dapagliflozin", "sitagliptin", "glimepiride",
++)
++UNSUPPORTED_SIGNALS = re.compile(
++    r"\b(?:bmi|body mass|pregnan\w*|breast.?feeding|renal|kidney function|"
++    r"hypoglyc\w*|retinopath\w*|pancreatit\w*|cardiovascular|blood pressure|"
++    r"blood glucose|smok\w*|consent|stable therap\w*|dose adjustment|"
++    r"cancer|stroke|seizure|infection|liver|hepatic|surgical|alcohol|"
++    r"duration of|years of treatment|ejection fraction)\b",
++    re.I,
++)
++
++
++def _clean_line(value: str) -> str:
++    value = re.sub(r"^\s*(?:(?:\d+)[.)]|[-*•])\s*", "", value)
++    return re.sub(r"\s+", " ", value).strip(" \t\r\n;•")
++
++
++def _criterion(criterion_id: str, description: str, kind: str, **kwargs: Any) -> dict:
++    return {
++        "id": criterion_id,
++        "description": description.strip(),
++        "type": kind,
++        **kwargs,
++    }
++
++
++def parse_eligibility_criteria(raw_text: str | None) -> dict[str, Any]:
++    """Parse only known, explicit criteria; preserve all unsupported text."""
++    inclusion: list[dict] = []
++    exclusion: list[dict] = []
++    unsupported: list[dict] = []
++    if not raw_text or not raw_text.strip():
++        placeholder = _criterion(
++            "UNSUPPORTED-001",
++            "ClinicalTrials.gov did not provide eligibility criteria text.",
++            "unsupported",
++            section="inclusion",
++        )
++        return {
++            "inclusion_criteria": [placeholder],
++            "exclusion_criteria": [],
++            "unsupported_criteria": [placeholder],
++            "parser_version": "8.1.0",
++        }
++
++    active_section: str | None = None
++    counters = {"inclusion": 0, "exclusion": 0, "unsupported": 0}
++    normalized_text = re.sub(
++        r"(?i)(?<!^)(?=\b(?:inclusion|exclusion)\s+criteria\b)",
++        "\n",
++        raw_text,
++    )
++    lines = re.split(r"[\r\n;]+", normalized_text)
++
++    for raw_line in lines:
++        line = _clean_line(raw_line)
++        if not line:
++            continue
++        heading = re.match(r"^(inclusion|exclusion)\s+criteria\b\s*:?[\s]*(.*)$", line, re.I)
++        if heading:
++            active_section = heading.group(1).lower()
++            line = heading.group(2).strip()
++            if not line or line.lower().startswith("for "):
++                continue
++        if active_section not in {"inclusion", "exclusion"}:
++            continue
++
++        target = inclusion if active_section == "inclusion" else exclusion
++        parsed: list[dict] = []
++        remaining = line
++
++        # Age ranges (inclusion: age within range; exclusion: age outside range).
++        age_range = re.search(
++            r"\b(?:age|aged)\s*(?:between\s*)?(\d{1,3})\s*(?:to|and|[-–])\s*(\d{1,3})\s*(?:years?|yrs?)\b",
++            remaining,
++            re.I,
++        )
++        if age_range:
++            low, high = sorted((int(age_range.group(1)), int(age_range.group(2))))
++            parsed.append(_criterion(
++                f"{active_section[:3].upper()}-{len(target)+1:03d}", line,
++                "age_range", min=low, max=high,
++            ))
++            remaining = remaining.replace(age_range.group(0), " ", 1)
++        else:
++            age_min = re.search(
++                r"\b(?:minimum age|age)\s*(?:of\s*)?(?:at least|>=|≥)\s*(\d{1,3})\s*(?:years?)?\b|\b(\d{1,3})\s+years?\s+of age or older\b",
++                remaining, re.I,
++            )
++            if age_min:
++                number = next(x for x in age_min.groups() if x is not None)
++                parsed.append(_criterion(
++                    f"{active_section[:3].upper()}-{len(target)+1:03d}", line,
++                    "age_min", min=int(number),
++                ))
++                remaining = remaining.replace(age_min.group(0), " ", 1)
++
++            age_lt = re.search(r"\bage\s*(?:<|less than)\s*(\d{1,3})\s*(?:years?)?\b", remaining, re.I)
++            age_gt = re.search(r"\bage\s*(?:>|greater than|over)\s*(\d{1,3})\s*(?:years?)?\b", remaining, re.I)
++            if age_lt:
++                parsed.append(_criterion(f"{active_section[:3].upper()}-{len(target)+1:03d}", line, "age_lt", value=int(age_lt.group(1))))
++                remaining = remaining.replace(age_lt.group(0), " ", 1)
++            if age_gt:
++                parsed.append(_criterion(f"{active_section[:3].upper()}-{len(target)+1:03d}", line, "age_gt", value=int(age_gt.group(1))))
++                remaining = remaining.replace(age_gt.group(0), " ", 1)
++
++        # HbA1c explicit numeric range and one-sided thresholds.
++        hba1c_range = re.search(
++            r"\b(?:HbA1c|A1c)\b.{0,35}?(?:>=|≥|>|at least)?\s*(\d+(?:\.\d+)?)\s*%?\s*(?:to|and|[-–])\s*(?:<=|≤|<|at most)?\s*(\d+(?:\.\d+)?)\s*%",
++            remaining, re.I,
++        )
++        if hba1c_range:
++            low, high = sorted((float(hba1c_range.group(1)), float(hba1c_range.group(2))))
++            parsed.append(_criterion(
++                f"{active_section[:3].upper()}-{len(target)+1:03d}", line,
++                "lab_range", test="hba1c", min=low, max=high, unit="%",
++            ))
++            remaining = remaining.replace(hba1c_range.group(0), " ", 1)
++        else:
++            hba1c_min = re.search(r"\b(?:HbA1c|A1c)\b\s*(?:>=|≥|>|at least|greater than)\s*(\d+(?:\.\d+)?)\s*%", remaining, re.I)
++            hba1c_max = re.search(r"\b(?:HbA1c|A1c)\b\s*(?:<=|≤|<|at most|less than)\s*(\d+(?:\.\d+)?)\s*%", remaining, re.I)
++            if hba1c_min:
++                parsed.append(_criterion(f"{active_section[:3].upper()}-{len(target)+1:03d}", line, "lab_min", test="hba1c", value=float(hba1c_min.group(1)), unit="%"))
++                remaining = remaining.replace(hba1c_min.group(0), " ", 1)
++            if hba1c_max:
++                parsed.append(_criterion(f"{active_section[:3].upper()}-{len(target)+1:03d}", line, "lab_max", test="hba1c", value=float(hba1c_max.group(1)), unit="%"))
++                remaining = remaining.replace(hba1c_max.group(0), " ", 1)
++
++        # Recognized diagnoses. More than one diagnosis in a line becomes separate criteria.
++        for pattern, canonical in DIAGNOSES:
++            for match in list(re.finditer(pattern, remaining, re.I)):
++                prefix = remaining[max(0, match.start() - 40):match.start()]
++                # Do not treat a diagnosis named after "except" or a generic
++                # reference to "other types of diabetes" as a separate criterion.
++                if re.search(r"\bexcept\s*$", prefix, re.I):
++                    continue
++                if canonical == "diabetes mellitus" and re.search(r"other types of diabetes", line, re.I):
++                    continue
++                parsed.append(_criterion(
++                    f"{active_section[:3].upper()}-{len(target)+len(parsed)+1:03d}", line,
++                    "diagnosis_present", value=canonical,
++                ))
++                remaining = remaining[:match.start()] + " " + remaining[match.end():]
++                break
++
++        # Medication use only when the line explicitly describes exposure/use.
++        if re.search(r"\b(?:taking|using|treated with|therapy with|on stable|current use of)\b", line, re.I):
++            for medication in MEDICATIONS:
++                if re.search(rf"\b{re.escape(medication)}\b", line, re.I):
++                    parsed.append(_criterion(
++                        f"{active_section[:3].upper()}-{len(target)+1:03d}", line,
++                        "medication_present", value=medication,
++                    ))
++                    break
++
++        # Hypersensitivity is an allergy criterion, not a medication-use criterion.
++        allergy = re.search(r"\b(?:hypersensitivity|allergic reaction|allergy)\s+to\s+(metformin|insulin|semaglutide|liraglutide)\b", line, re.I)
++        if allergy:
++            parsed.append(_criterion(
++                f"{active_section[:3].upper()}-{len(target)+1:03d}", line,
++                "allergy_present", value=allergy.group(1).lower(),
++            ))
++
++        # A known complex condition or modifier that this parser does not model must
++        # remain unknown even if another part of the line was recognized.
++        if not parsed or UNSUPPORTED_SIGNALS.search(line) or re.search(r"\b(?:except|unless|at screening|stable therapy|in the opinion of)\b", line, re.I):
++            counters["unsupported"] += 1
++            item = _criterion(
++                f"UNSUPPORTED-{counters['unsupported']:03d}", line,
++                "unsupported", section=active_section,
++                reason="This eligibility statement contains requirements not safely normalized by parser 8.1.0.",
++            )
++            unsupported.append(item)
++            target.append(item)
++        target.extend(parsed)
++
++    if not inclusion and not exclusion:
++        item = _criterion(
++            "UNSUPPORTED-001", "Eligibility text could not be divided into inclusion/exclusion sections.",
++            "unsupported", section="inclusion",
++            reason="The original eligibility text is preserved but its section structure was not recognized.",
++        )
++        inclusion.append(item)
++        unsupported.append(item)
++
++    for prefix, section_items in (("INC", inclusion), ("EXC", exclusion)):
++        supported_index = 0
++        for item in section_items:
++            if item.get("type") != "unsupported":
++                supported_index += 1
++                item["id"] = f"{prefix}-{supported_index:03d}"
++
++    return {
++        "inclusion_criteria": inclusion,
++        "exclusion_criteria": exclusion,
++        "unsupported_criteria": unsupported,
++        "parser_version": "8.1.0",
++    }
+diff --git a/app/trials/matching.py b/app/trials/matching.py
+index 4c2397e..3ea5153 100644
+--- a/app/trials/matching.py
++++ b/app/trials/matching.py
+@@ -185,9 +185,13 @@ def _evaluate_criterion(criterion: dict, facts: dict, age: int | None, rag_conte
+ 
+     if kind == "diagnosis_present":
+         evidence = [x for x in facts["diagnoses"] if value in x]
+-        result.update(status="met" if evidence else "unknown", evidence=evidence)
+-        if not evidence:
+-            result["reason"] = "No matching diagnosis was found; absence from the available record is not proof that the condition is absent."
++        negative = _explicit_negative_evidence(value, context, "diagnosis")
++        if evidence:
++            result.update(status="met", evidence=evidence)
++        elif negative:
++            result.update(status="not_met", evidence=negative)
++        else:
++            result.update(status="unknown", evidence=[], reason="No matching diagnosis or explicit negative statement was found; absence from the record is not proof of absence.")
+     elif kind == "diagnosis_absent":
+         found = [x for x in facts["diagnoses"] if value in x]
+         negative = _explicit_negative_evidence(value, context, "diagnosis")
+@@ -204,9 +208,13 @@ def _evaluate_criterion(criterion: dict, facts: dict, age: int | None, rag_conte
+             result["reason"] = "No matching medication was found in the available record."
+     elif kind == "allergy_present":
+         evidence = [x for x in facts["allergies"] if value in x]
+-        result.update(status="met" if evidence else "unknown", evidence=evidence)
+-        if not evidence:
+-            result["reason"] = "No matching allergy was found; absence of an allergy record is not proof of no allergy."
++        negative = _explicit_negative_evidence(value, context, "allergy")
++        if evidence:
++            result.update(status="met", evidence=evidence)
++        elif negative:
++            result.update(status="not_met", evidence=negative)
++        else:
++            result.update(status="unknown", evidence=[], reason="No matching allergy or explicit negative allergy statement was found.")
+     elif kind == "allergy_absent":
+         found = [x for x in facts["allergies"] if value in x]
+         negative = _explicit_negative_evidence(value, context, "allergy")
+@@ -216,13 +224,22 @@ def _evaluate_criterion(criterion: dict, facts: dict, age: int | None, rag_conte
+             result.update(status="met", evidence=negative)
+         else:
+             result.update(status="unknown", evidence=[], reason="No explicit negative allergy statement was found.")
+-    elif kind == "age_range":
++    elif kind in {"age_range", "age_min", "age_max", "age_lt", "age_gt"}:
+         if age is None:
+             result.update(status="unknown", evidence=[], reason="Patient birth date is unavailable or invalid.")
+         else:
+-            met = int(criterion["min"]) <= age <= int(criterion["max"])
++            if kind == "age_range":
++                met = int(criterion["min"]) <= age <= int(criterion["max"])
++            elif kind == "age_min":
++                met = age >= int(criterion["min"])
++            elif kind == "age_max":
++                met = age <= int(criterion["max"])
++            elif kind == "age_lt":
++                met = age < int(criterion["value"])
++            else:
++                met = age > int(criterion["value"])
+             result.update(status="met" if met else "not_met", evidence=[{"age": age}])
+-    elif kind == "lab_range":
++    elif kind in {"lab_range", "lab_min", "lab_max"}:
+         matching = [x for x in facts["labs"] if _normalize(criterion.get("test")) in x["name"]]
+         expected_unit = _normalize_unit(criterion.get("unit"))
+         compatible = [item for item in matching if not expected_unit or _normalize_unit(item.get("unit")) == expected_unit]
+@@ -232,7 +249,12 @@ def _evaluate_criterion(criterion: dict, facts: dict, age: int | None, rag_conte
+             result.update(status="unknown", evidence=matching, reason="Laboratory unit is missing or incompatible with the criterion.")
+         else:
+             observed = compatible[0]
+-            met = float(criterion["min"]) <= observed["value"] <= float(criterion["max"])
++            if kind == "lab_range":
++                met = float(criterion["min"]) <= observed["value"] <= float(criterion["max"])
++            elif kind == "lab_min":
++                met = observed["value"] >= float(criterion["value"])
++            else:
++                met = observed["value"] <= float(criterion["value"])
+             result.update(status="met" if met else "not_met", evidence=[observed])
+     else:
+         result.update(status="unknown", evidence=[], reason="Unsupported criterion type.")
+@@ -240,14 +262,21 @@ def _evaluate_criterion(criterion: dict, facts: dict, age: int | None, rag_conte
+ 
+ 
+ class ClinicalTrialMatchingAgent:
+-    """Explainable, deterministic matching against a synthetic trial catalog."""
++    """Explainable, deterministic matching against synthetic or normalized trial records."""
+ 
+     def __init__(self, *, fhir_client, rag_agent, catalog=None):
+         self.fhir_client = fhir_client
+         self.rag_agent = rag_agent
+         self.catalog = catalog if catalog is not None else load_trial_catalog()
+ 
+-    async def match(self, patient_reference: str, *, top_k: int = 10) -> dict:
++    async def match(
++        self,
++        patient_reference: str,
++        *,
++        top_k: int = 10,
++        catalog: list[dict] | None = None,
++        catalog_type: str = "synthetic_test_catalog",
++    ) -> dict:
+         patient_reference = patient_reference.strip()
+         if not patient_reference:
+             raise ValueError("patient_reference must not be empty.")
+@@ -272,7 +301,8 @@ class ClinicalTrialMatchingAgent:
+         age = _age_from_birth_date(patient.get("birthDate"))
+ 
+         matches = []
+-        for trial in self.catalog[:top_k]:
++        selected_catalog = catalog if catalog is not None else self.catalog
++        for trial in selected_catalog[:top_k]:
+             inclusion = [_evaluate_criterion(c, facts, age, rag_results) for c in trial.get("inclusion_criteria", [])]
+             exclusion = [_evaluate_criterion(c, facts, age, rag_results) for c in trial.get("exclusion_criteria", [])]
+             inclusion_met = sum(x["status"] == "met" for x in inclusion)
+@@ -289,7 +319,7 @@ class ClinicalTrialMatchingAgent:
+                 assessment = "requires_more_information"
+             else:
+                 assessment = "potential_match"
+-            matches.append({
++            match_record = {
+                 "trial_id": trial["trial_id"],
+                 "title": trial["title"],
+                 "phase": trial.get("phase"),
+@@ -309,7 +339,12 @@ class ClinicalTrialMatchingAgent:
+                 },
+                 "inclusion_criteria": inclusion,
+                 "exclusion_criteria": exclusion,
+-            })
++            }
++            if trial.get("source_url"):
++                match_record["source_url"] = trial["source_url"]
++            if trial.get("study_metadata"):
++                match_record["study_metadata"] = trial["study_metadata"]
++            matches.append(match_record)
+ 
+         matches.sort(key=lambda x: (x["assessment"] == "potential_match", x["matching_score"]), reverse=True)
+         return {
+@@ -319,7 +354,7 @@ class ClinicalTrialMatchingAgent:
+             "clinical_facts": facts,
+             "clinical_context": rag_results,
+             "matches": matches,
+-            "catalog_type": "synthetic_test_catalog",
++            "catalog_type": catalog_type,
+             "human_review_required": True,
+             "disclaimer": "Research support only. This is not a clinical eligibility determination or medical advice. A qualified research team must verify all criteria and source records.",
+             **({"retrieval_warning": rag_context["retrieval_warning"]} if rag_context.get("retrieval_warning") else {}),
+diff --git a/docs/PHASE8.1-REAL-CLINICAL-TRIAL-MATCHING.md b/docs/PHASE8.1-REAL-CLINICAL-TRIAL-MATCHING.md
+new file mode 100644
+index 0000000..5462ccc
+--- /dev/null
++++ b/docs/PHASE8.1-REAL-CLINICAL-TRIAL-MATCHING.md
+@@ -0,0 +1,94 @@
++# Phase 8.1 — Real ClinicalTrials.gov Patient-to-Trial Matching
++
++## Goal
++
++Match one patient already represented in the platform's FHIR backend against one real ClinicalTrials.gov study identified by its NCT ID. The endpoint retrieves the current public study record, normalizes a conservative subset of eligibility statements, compares those rules with patient-scoped FHIR and RAG evidence, and persists the result in PostgreSQL.
++
++This is research-support software only. It does not determine eligibility, make clinical decisions, or replace review by a qualified research team.
++
++## Endpoint
++
++`POST /api/v1/clinical/trial-matches/real`
++
++Header: `X-API-Key: <CHAT_API_KEY>`
++
++Request:
++
++```json
++{
++  "patient_reference": "PAT-SYN-005",
++  "nct_id": "NCT07868939"
++}
++```
++
++The NCT ID must match `NCT` followed by eight digits. Lowercase input is normalized to uppercase.
++
++## Processing flow
++
++1. The backend requests the full current study record from ClinicalTrials.gov API v2 using only the public NCT ID. Patient data is never sent to ClinicalTrials.gov.
++2. The raw public study record is upserted into PostgreSQL `clinical_trial_registry`.
++3. Eligibility text is split into inclusion and exclusion sections.
++4. The deterministic parser extracts only a limited allowlist: age bounds, HbA1c ranges/thresholds, selected diagnoses, selected medication exposure, and selected drug hypersensitivity statements.
++5. Unsupported or complex statements are retained as `unsupported` criteria. They evaluate as `unknown`; they are never silently considered satisfied.
++6. The existing matching agent retrieves the patient's FHIR resources and patient-scoped RAG passages, evaluates supported rules, and keeps evidence provenance.
++7. The result is saved in `clinical_trial_match_runs` and returned with the NCT source URL, parser version, original eligibility text, supported/unsupported counts, and study metadata.
++
++## Parser boundaries
++
++Parser version: `8.1.0`.
++
++Supported rule types include:
++- `diagnosis_present`
++- `medication_present`
++- `allergy_present`
++- `age_range`, `age_min`, `age_max`, `age_lt`, `age_gt`
++- `lab_range`, `lab_min`, `lab_max` for HbA1c
++
++Complex criteria such as BMI, pregnancy, renal function, duration of stable therapy, severe hypoglycemia, consent requirements, and multi-part investigator judgments remain unsupported unless explicitly modeled in a future parser version. Unsupported criteria are included in the result and keep the assessment at `requires_more_information`.
++
++Structured ClinicalTrials.gov `minimumAge` and `maximumAge` are used when the free-text parser has not already extracted the corresponding age bound.
++
++## Example PowerShell request
++
++```powershell
++$body = @{
++    patient_reference = "PAT-SYN-005"
++    nct_id = "NCT07868939"
++} | ConvertTo-Json
++
++$result = Invoke-RestMethod `
++    -Uri "http://localhost:8080/api/v1/clinical/trial-matches/real" `
++    -Method POST `
++    -Headers @{ "X-API-Key" = $chatKey } `
++    -ContentType "application/json" `
++    -Body $body
++
++$result | ConvertTo-Json -Depth 30
++```
++
++Retrieve the persisted run with the existing endpoint:
++
++`GET /api/v1/clinical/trial-matches/{match_run_id}`
++
++## Cost and data boundaries
++
++- No new GCP infrastructure is introduced.
++- The public ClinicalTrials.gov API does not require an API key.
++- No Gemini text-generation call is made by the parser/matcher.
++- Patient-scoped RAG retrieval still generates an embedding using the configured Vertex AI embedding model and queries Qdrant; this may incur the existing embedding cost.
++- The public trial record is stored in PostgreSQL; patient facts and match results remain in the existing platform databases.
++- Use synthetic data for POC testing. Do not upload real patient data to this demo.
++
++## Validation
++
++```powershell
++python -m pytest -q tests/test_eligibility_parser.py tests/test_real_trial_matching_schema.py tests/test_trial_matching.py tests/test_clinicaltrials_client.py
++
++docker compose exec api python -m compileall -q app
++
++docker compose --profile ai --profile healthcare build api
++
++docker compose --profile ai --profile healthcare up -d --force-recreate api
++```
++
++Check `/health` and `/ready` before invoking the endpoint.
+diff --git a/tests/test_eligibility_parser.py b/tests/test_eligibility_parser.py
+new file mode 100644
+index 0000000..768f5db
+--- /dev/null
++++ b/tests/test_eligibility_parser.py
+@@ -0,0 +1,50 @@
++from app.trials.eligibility_parser import parse_eligibility_criteria
++
++
++def test_parser_extracts_common_inclusion_and_exclusion_criteria():
++    raw = """Inclusion Criteria:
++    1. Age >=18 years of age at the time of signing the informed consent.
++    2. Have Type 2 Diabetes Mellitus, with HbA1c >= 7% to <= 11% at screening, on stable therapy for the last 3 months.
++
++    Exclusion Criteria:
++    1. Have Type 1 Diabetes Mellitus.
++    2. Age <18 years.
++    3. Known hypersensitivity to Metformin.
++    """
++    parsed = parse_eligibility_criteria(raw)
++    inclusion_types = [item["type"] for item in parsed["inclusion_criteria"]]
++    exclusion_types = [item["type"] for item in parsed["exclusion_criteria"]]
++
++    assert "age_min" in inclusion_types
++    assert "diagnosis_present" in inclusion_types
++    assert "lab_range" in inclusion_types
++    assert "unsupported" in inclusion_types  # consent/stable therapy remains for human review
++    lab = next(item for item in parsed["inclusion_criteria"] if item["type"] == "lab_range")
++    assert (lab["min"], lab["max"], lab["unit"]) == (7.0, 11.0, "%")
++    assert "diagnosis_present" in exclusion_types
++    assert "age_lt" in exclusion_types
++    assert "allergy_present" in exclusion_types
++    assert parsed["unsupported_criteria"]
++
++
++def test_parser_keeps_unrecognized_criteria_as_unknown():
++    parsed = parse_eligibility_criteria(
++        "Inclusion Criteria:\nBMI between 27 and 35 kg/m2.\n"
++        "Exclusion Criteria:\nPregnancy or breastfeeding."
++    )
++    assert all(item["type"] == "unsupported" for item in parsed["inclusion_criteria"])
++    assert all(item["type"] == "unsupported" for item in parsed["exclusion_criteria"])
++
++
++def test_parser_handles_missing_eligibility_text():
++    parsed = parse_eligibility_criteria(None)
++    assert parsed["inclusion_criteria"][0]["type"] == "unsupported"
++    assert parsed["unsupported_criteria"]
++
++
++def test_parser_does_not_misread_type_two_exception_as_exclusion():
++    parsed = parse_eligibility_criteria(
++        "Exclusion Criteria:\nHave Type 1 Diabetes Mellitus or any other types of diabetes except Type 2 Diabetes Mellitus."
++    )
++    diagnoses = [item.get("value") for item in parsed["exclusion_criteria"] if item["type"] == "diagnosis_present"]
++    assert diagnoses == ["type 1 diabetes mellitus"]
+diff --git a/tests/test_real_trial_matching_schema.py b/tests/test_real_trial_matching_schema.py
+new file mode 100644
+index 0000000..8ba2afc
+--- /dev/null
++++ b/tests/test_real_trial_matching_schema.py
+@@ -0,0 +1,21 @@
++import pytest
++from pydantic import ValidationError
++
++from app.schemas.real_trial_matching import RealClinicalTrialMatchRequest
++
++
++def test_real_trial_match_request_normalizes_nct_id():
++    request = RealClinicalTrialMatchRequest(
++        patient_reference=" PAT-SYN-005 ",
++        nct_id="nct07868939",
++    )
++    assert request.patient_reference == "PAT-SYN-005"
++    assert request.nct_id == "NCT07868939"
++
++
++def test_real_trial_match_request_rejects_invalid_nct_id():
++    with pytest.raises(ValidationError):
++        RealClinicalTrialMatchRequest(
++            patient_reference="PAT-SYN-005",
++            nct_id="NCT123",
++        )
+diff --git a/tests/test_trial_matching.py b/tests/test_trial_matching.py
+index e636d26..1e0abe4 100644
+--- a/tests/test_trial_matching.py
++++ b/tests/test_trial_matching.py
+@@ -103,3 +103,57 @@ async def test_trial_matching_rejects_missing_patient():
+     agent = ClinicalTrialMatchingAgent(fhir_client=MissingFHIR(), rag_agent=FakeRAG())
+     with pytest.raises(LookupError):
+         await agent.match("PAT-UNKNOWN")
++
++
++@pytest.mark.asyncio
++async def test_real_trial_catalog_can_be_matched_without_replacing_synthetic_catalog():
++    trial = {
++        "trial_id": "NCT00000001",
++        "title": "Synthetic API-shaped study",
++        "status": "RECRUITING",
++        "condition": "Type 2 diabetes mellitus",
++        "summary": "Test only",
++        "source_url": "https://clinicaltrials.gov/study/NCT00000001",
++        "inclusion_criteria": [
++            {"id": "INC-001", "type": "diagnosis_present", "value": "type 2 diabetes mellitus", "description": "Type 2 diabetes"},
++            {"id": "INC-002", "type": "lab_range", "test": "hba1c", "min": 6.5, "max": 10.0, "unit": "%", "description": "HbA1c range"},
++        ],
++        "exclusion_criteria": [
++            {"id": "EXC-001", "type": "diagnosis_present", "value": "type 1 diabetes mellitus", "description": "Type 1 diabetes"},
++        ],
++    }
++    agent = ClinicalTrialMatchingAgent(fhir_client=FakeFHIR(), rag_agent=FakeRAG())
++    result = await agent.match("PAT-SYN-005", catalog=[trial], catalog_type="clinicaltrials.gov")
++
++    assert result["catalog_type"] == "clinicaltrials.gov"
++    assert result["matches"][0]["trial_id"] == "NCT00000001"
++    assert result["matches"][0]["source_url"] == trial["source_url"]
++    assert result["matches"][0]["inclusion_criteria"][1]["status"] == "met"
++    assert result["matches"][0]["exclusion_criteria"][0]["status"] == "unknown"
++    assert result["matches"][0]["assessment"] == "requires_more_information"
++
++
++def test_exclusion_diagnosis_can_be_cleared_by_explicit_negative_evidence():
++    facts = _collect_clinical_facts([])
++    criterion = {
++        "id": "EXC-T1D",
++        "type": "diagnosis_present",
++        "value": "type 1 diabetes mellitus",
++        "description": "Type 1 diabetes mellitus",
++    }
++    context = [{
++        "document_id": "doc-negative",
++        "text": "The patient has no history of type 1 diabetes mellitus.",
++    }]
++    result = _evaluate_criterion(criterion, facts, None, context)
++    assert result["status"] == "not_met"
++
++
++def test_structured_age_maximum_is_evaluated():
++    facts = _collect_clinical_facts([])
++    result = _evaluate_criterion(
++        {"id": "AGE-MAX", "type": "age_max", "max": 75},
++        facts,
++        46,
++    )
++    assert result["status"] == "met"
